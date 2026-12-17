@@ -46,6 +46,12 @@
  * Picked up by Aaahh, https://github.com/Aaahh/xwinwrap
  */
 
+/*
+ * Changed for dwm-wallpaper, 2026-12-17, from
+ * https://github.com/mmhobi7/xwinwrap (0.9):
+ * -pause-hidden SOCKET pauses mpv while windows cover the wallpaper completely.
+ */
+
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
@@ -60,6 +66,11 @@
 #include <stdio.h>
 #include <stdbool.h>
 #include <unistd.h>
+#include <errno.h>
+#include <poll.h>
+#include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -169,11 +180,104 @@ static int get_argb_visual(Visual **visual, int *depth) {
 
 static void sigHandler(int sig) { kill(pid, sig); }
 
+/* The mpv IPC socket given with -pause-hidden, or NULL. */
+static const char *pauseSocket = NULL;
+
+static bool validSocket(const char *path) {
+  return path[0] == '/' &&
+         strlen(path) < sizeof(((struct sockaddr_un *)0)->sun_path);
+}
+
+/* Ask mpv to pause or to play. False if it did not accept: it may still be
+ * starting, and the caller tries again. */
+static bool setPaused(bool pause) {
+  struct sockaddr_un address = {.sun_family = AF_UNIX};
+  struct timeval patience = {.tv_sec = 1};
+  const char *command =
+      pause ? "{\"command\":[\"set_property\",\"pause\",true],\"request_id\":1}\n"
+            : "{\"command\":[\"set_property\",\"pause\",false],\"request_id\":1}\n";
+  bool accepted = false;
+  FILE *replies;
+  char *line = NULL;
+  size_t size = 0;
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+
+  if (fd < 0)
+    return false;
+  strcpy(address.sun_path, pauseSocket); /* validSocket() checked the length */
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &patience, sizeof(patience));
+  if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0 ||
+      send(fd, command, strlen(command), MSG_NOSIGNAL) !=
+          (ssize_t)strlen(command) ||
+      !(replies = fdopen(fd, "r"))) {
+    close(fd);
+    return false;
+  }
+  while (getline(&line, &size, replies) > 0) {
+    if (strstr(line, "\"request_id\":1")) {
+      accepted = strstr(line, "\"error\":\"success\"") != NULL;
+      /* Read on until mpv closes the connection. Closing first would leave it
+       * writing events to a dead socket, which it reports as an error. */
+      shutdown(fd, SHUT_WR);
+    }
+  }
+  free(line);
+  fclose(replies);
+  if (debug)
+    fprintf(stderr, NAME ": mpv pause=%d accepted=%d\n", pause, accepted);
+  return accepted;
+}
+
+/* Wait for the command to end. Meanwhile pause mpv when other windows cover the
+ * wallpaper completely, and let it play again as soon as a part is visible.
+ * Sleeps between events; signals is a signalfd for SIGCHLD, SIGTERM, SIGINT. */
+static int waitAndPause(int signals) {
+  struct pollfd fds[2] = {{.fd = ConnectionNumber(display), .events = POLLIN},
+                          {.fd = signals, .events = POLLIN}};
+  struct signalfd_siginfo info;
+  bool hidden = false, paused = false;
+  int status = 0, delay = 200;
+
+  for (;;) {
+    while (XPending(display)) {
+      XEvent event;
+
+      XNextEvent(display, &event);
+      if (event.type == VisibilityNotify) {
+        if (debug)
+          fprintf(stderr, NAME ": visibility state=%d\n",
+                  event.xvisibility.state);
+        hidden = event.xvisibility.state == VisibilityFullyObscured;
+        delay = 200; /* a window that only passes by changes nothing */
+        if (!hidden && paused && setPaused(false))
+          paused = false;
+      }
+    }
+    int ready = poll(fds, 2, hidden == paused ? -1 : delay);
+
+    if (ready == 0) {
+      if (setPaused(hidden))
+        paused = hidden;
+      else
+        delay = 1000;
+    }
+    if (ready > 0 && fds[1].revents &&
+        read(signals, &info, sizeof(info)) == sizeof(info)) {
+      if (info.ssi_signo != SIGCHLD)
+        kill(pid, info.ssi_signo);
+      else if (waitpid(pid, &status, WNOHANG) == pid)
+        return status;
+    }
+  }
+}
+
 static void usage(void) {
   fprintf(stderr, "%s v%s \n", NAME, VERSION);
   fprintf(stderr, "\nUsage: %s [-g {w}x{h}+{x}+{y}] [-ni] [-argb] [-fdt]\n \
                [-fs] [-un] [-s] [-st] [-sp] [-a] [-b] [-nf] [-o OPACITY]\n \
-               [-sh SHAPE] [-ov] [-ovr] [-d] [-debug] -- COMMAND ARG1...\n",
+               [-sh SHAPE] [-ov] [-ovr] [-d] [-debug] [-pause-hidden SOCKET]\n \
+               -- COMMAND ARG1...\n",
           NAME);
   fprintf(stderr, "Options:\n \
             -g      - Specify Geometry (w=width, h=height, x=x-coord,\n \
@@ -198,7 +302,9 @@ static void usage(void) {
             -ovr    - Set override_redirect flag on root window (For seamless\n \
                       desktop background integration in fullscreenmode)\n \
             -d      - Daemonize\n \
-            -debug  - Enable debug messages\n");
+            -debug  - Enable debug messages\n \
+            -pause-hidden - Pause mpv while windows cover the wallpaper\n \
+                      completely. SOCKET is its --input-ipc-server\n");
 }
 
 static Window find_subwindow(Window win, int w, int h) {
@@ -385,6 +491,13 @@ int main(int argc, char **argv) {
       debug = true;
     } else if (strcmp(argv[i], "-d") == 0) {
       daemonize = true;
+    } else if (strcmp(argv[i], "-pause-hidden") == 0) {
+      if (++i >= argc || !validSocket(argv[i])) {
+        fprintf(stderr,
+                NAME ": -pause-hidden needs the absolute path of a socket\n");
+        return 1;
+      }
+      pauseSocket = argv[i];
     } else if (strcmp(argv[i], "--") == 0) {
       break;
     } else {
@@ -740,9 +853,30 @@ int main(int argc, char **argv) {
                       ShapeSet);
   }
 
+  sigset_t handled, before;
+  int signals = -1;
+
+  if (pauseSocket) {
+    /* With backing store the X server keeps drawing a covered window, and never
+     * reports that it is covered. */
+    XSetWindowAttributes plain = {.backing_store = NotUseful};
+    XChangeWindowAttributes(display, window.window, CWBackingStore, &plain);
+    XSelectInput(display, window.window, VisibilityChangeMask);
+    sigemptyset(&handled);
+    sigaddset(&handled, SIGCHLD);
+    sigaddset(&handled, SIGTERM);
+    sigaddset(&handled, SIGINT);
+    sigprocmask(SIG_BLOCK, &handled, &before);
+    signals = signalfd(-1, &handled, SFD_CLOEXEC);
+    if (signals < 0) {
+      perror(NAME ": signalfd");
+      return 1;
+    }
+  }
+
   XMapWindow(display, window.window);
 
-  XSync(display, window.window);
+  XSync(display, False);
 
   sprintf(widArg, "0x%x", (int)window.window);
 
@@ -753,6 +887,8 @@ int main(int argc, char **argv) {
     perror("fork");
     return 1;
   case 0:
+    if (pauseSocket)
+      sigprocmask(SIG_SETMASK, &before, NULL);
     execvp(childArgv[0], childArgv);
     perror(childArgv[0]);
     exit(2);
@@ -761,18 +897,17 @@ int main(int argc, char **argv) {
     break;
   }
 
-  signal(SIGTERM, sigHandler);
-  signal(SIGINT, sigHandler);
-
-  for (;;) {
-    if (waitpid(pid, &status, 0) != -1) {
-      if (WIFEXITED(status))
-        fprintf(stderr, "%s died, exit status %d\n", childArgv[0],
-                WEXITSTATUS(status));
-
-      break;
-    }
+  if (pauseSocket) {
+    status = waitAndPause(signals);
+  } else {
+    signal(SIGTERM, sigHandler);
+    signal(SIGINT, sigHandler);
+    while (waitpid(pid, &status, 0) == -1 && errno == EINTR)
+      ;
   }
+  if (WIFEXITED(status) && (WEXITSTATUS(status) != 0 || debug))
+    fprintf(stderr, "%s died, exit status %d\n", childArgv[0],
+            WEXITSTATUS(status));
 
   XDestroyWindow(display, window.window);
   XCloseDisplay(display);

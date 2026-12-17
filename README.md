@@ -1,0 +1,65 @@
+# dwm-wallpaper
+
+Sets a picture, GIF or video behind the windows on X11, and the same for a login screen and a lock screen.
+Made for dwm, which draws no desktop of its own. Written in Python; nothing has to keep running for a still picture.
+
+    dwm-wallpaper desktop ~/wallpapers/sea.jpg
+    dwm-wallpaper desktop ~/wallpapers/rain.gif
+    dwm-wallpaper desktop FILE --fit contain       whole picture with black bars instead of cropping
+    dwm-wallpaper black                            plain black again
+    dwm-wallpaper undo                             take back the last change
+    dwm-wallpaper status                           what is set and playing
+
+- A still picture is given to the X server, and the program ends.
+- A GIF or video is played by mpv. It pauses while other windows cover it completely.
+- A GIF is converted to a video once, in `~/.cache/dwm-wallpaper`, so that the graphics card can play it.
+- Every monitor gets the picture.
+
+## Install
+
+Needs X11, Python 3.11 or newer, Pillow, mpv and ffmpeg. On Devuan and Debian:
+
+    sudo apt install gcc make libx11-dev libxext-dev libxrender-dev python3-pil mpv ffmpeg x11-xserver-utils
+    make
+    sudo make install
+
+This puts `dwm-wallpaper`, its bash completion and `xwinwrap` in `/usr/local`. To remove them: `sudo make uninstall`.
+
+Show the chosen wallpaper at every login by adding this line to `~/.xinitrc`, before the line that starts dwm:
+
+    dwm-wallpaper start &
+
+## Login and lock screen
+
+`login` and `lock` write a blurred and darkened copy of a picture to these files:
+
+    /usr/local/share/login-screen/background.png
+    /usr/local/share/lock-screen/background.png
+
+Make the two folders yours once, so that this needs no root:
+
+    sudo install -d -o "$USER" /usr/local/share/login-screen /usr/local/share/lock-screen
+
+Then point your login screen or locker to the file, for example `i3lock -i /usr/local/share/lock-screen/background.png`.
+
+    dwm-wallpaper login FILE
+    dwm-wallpaper lock FILE --blur 8 --dim 40      blur 0 to 50, dim 0 to 100
+    dwm-wallpaper login                            use the desktop wallpaper
+    dwm-wallpaper all FILE                         desktop, login and lock
+    dwm-wallpaper blur 4                           change both, keep the pictures
+
+GIFs and videos move there only with the login and lock screen of
+[devuan-config](https://github.com/KaiserGcmn/devuan-config): the frames are stored inside the PNG file. Every other
+program shows the first picture. `dwm-wallpaper preview login|lock` needs that login screen too.
+
+## xwinwrap
+
+`xwinwrap/` is [xwinwrap 0.9](https://github.com/mmhobi7/xwinwrap) with one more option: `-pause-hidden SOCKET` tells
+mpv to pause while windows cover the wallpaper completely. The first commit has the original file, so `git diff` shows
+the change.
+
+With a compositor such as picom the wallpaper never counts as covered, and the video keeps playing.
+
+## Licence
+
+MIT (`LICENSE`). xwinwrap has its own licence at the top of `xwinwrap/xwinwrap.c`.

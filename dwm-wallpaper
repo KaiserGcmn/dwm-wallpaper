@@ -1,0 +1,1118 @@
+#!/usr/bin/python3
+"""Set the picture, GIF or video behind DWM, the login screen and the lock.
+
+A still picture (or plain black, the default) is handed to the X server, so no
+program stays running for it. A GIF or video is played by mpv in xwinwrap.
+The login and the lock screen play GIFs and videos too: their frames are stored
+inside the background picture, the first 30 seconds at most.
+
+  desktop FILE          set the desktop wallpaper (same as "set")
+  login [FILE]          set the login screen (greetd) background
+  lock [FILE]           set the lock screen background
+  all FILE              set all three to one picture
+  blur N                change the blur of login and lock, keeping their pictures
+  dim N                 change how dark login and lock are, keeping their pictures
+  preview login|lock [FILE]
+                        show that screen full screen without changing anything;
+                        any key or click closes it
+  undo                  take back the last change; a second undo brings it back
+  status                show what is set
+
+Options for login, lock, all and preview:
+  --blur N              0 (sharp) to 50
+  --dim N               0 (as bright as the picture) to 100 (black)
+  --fit fill|contain    fill the screen and crop, or show the whole picture
+                        with black bars; also for desktop
+
+With an option and no FILE, a screen keeps its picture. Without both, login and
+lock use the desktop wallpaper (one frame of a GIF or video). Blur and dim stay
+when a screen gets a new picture; fit starts over, because it belongs to the
+picture. The desktop itself is never blurred or dimmed. The lock shows the login
+background until it has its own."""
+
+import argparse
+import base64
+import collections
+import contextlib
+import ctypes
+import fcntl
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def request(endpoint, command):
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(2)
+        connection.connect(str(endpoint))
+        connection.sendall(json.dumps({"command": command, "request_id": 1}).encode() + b"\n")
+        with connection.makefile("rb") as stream:
+            for line in stream:
+                reply = json.loads(line)
+                if reply.get("request_id") == 1:
+                    # Let mpv end the connection: half-close and read to EOF.
+                    # Closing at once left mpv writing events (or holding
+                    # unread data) on a dead socket, which it logged as
+                    # "[ipc_N] Write error (Broken pipe)" / "Read error".
+                    try:
+                        connection.shutdown(socket.SHUT_WR)
+                        for _ in stream:
+                            pass
+                    except OSError:
+                        pass
+                    if reply.get("error") != "success":
+                        raise RuntimeError(reply.get("error", "mpv command failed"))
+                    return reply.get("data")
+    raise RuntimeError("Wallpaper player closed the connection")
+
+
+def configured_file(config):
+    """The selected wallpaper file, or None for plain black.
+
+    Black is used when nothing is selected, when the selection is
+    {"path": null}, and when the selected file is gone."""
+    try:
+        value = json.loads(config.read_text())["path"]
+        if value is None:
+            return None
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            path = Path.home() / path
+        if path.is_file():
+            return path.resolve()
+    except (FileNotFoundError, KeyError, ValueError, TypeError):
+        pass
+    return None
+
+
+class RootWindow:
+    """The background of the root window, which is the whole desktop when no
+    player runs. The X server keeps it after this program has ended. The picture's
+    id is in _XROOTPMAP_ID and ESETROOT_PMAP_ID, the usual place: whoever sets the
+    next background frees it from there."""
+
+    PIXMAP, TRUE_COLOUR_DEPTHS = 20, (24, 32)     # 20: the predefined atom PIXMAP
+
+    def __init__(self):
+        C, P, U, I = ctypes, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int
+        self.x = x = C.CDLL("libX11.so.6")
+        for name, result, arguments in (
+                ("XOpenDisplay", P, [C.c_char_p]), ("XCloseDisplay", I, [P]),
+                ("XDefaultScreen", I, [P]), ("XDefaultRootWindow", U, [P]),
+                ("XDefaultVisual", P, [P, I]), ("XDefaultDepth", I, [P, I]),
+                ("XDisplayWidth", I, [P, I]), ("XDisplayHeight", I, [P, I]),
+                ("XInternAtom", U, [P, C.c_char_p, I]), ("XSync", I, [P, I]),
+                ("XCreatePixmap", U, [P, U, C.c_uint, C.c_uint, C.c_uint]),
+                ("XCreateGC", P, [P, U, U, P]), ("XFree", I, [P]),
+                ("XCreateImage", P, [P, P, C.c_uint, I, I, C.c_char_p, C.c_uint, C.c_uint, I, I]),
+                ("XPutImage", I, [P, U, P, P, I, I, I, I, C.c_uint, C.c_uint]),
+                ("XSetWindowBackgroundPixmap", I, [P, U, U]), ("XSetWindowBackground", I, [P, U, U]),
+                ("XClearWindow", I, [P, U]), ("XKillClient", I, [P, U]),
+                ("XSetCloseDownMode", I, [P, I]), ("XDeleteProperty", I, [P, U, U]),
+                ("XChangeProperty", I, [P, U, U, U, I, I, C.POINTER(U), I]),
+                ("XGetWindowProperty", I, [P, U, U, C.c_long, C.c_long, I, U, C.POINTER(U),
+                                           C.POINTER(I), C.POINTER(U), C.POINTER(U), C.POINTER(P)])):
+            function = getattr(x, name)
+            function.restype, function.argtypes = result, arguments
+        self.display = x.XOpenDisplay(None)
+        if not self.display:
+            raise RuntimeError("no X display")
+        self.screen, self.root = x.XDefaultScreen(self.display), x.XDefaultRootWindow(self.display)
+        self.size = (x.XDisplayWidth(self.display, self.screen),
+                     x.XDisplayHeight(self.display, self.screen))
+        self.atoms = [x.XInternAtom(self.display, name, 0)
+                      for name in (b"_XROOTPMAP_ID", b"ESETROOT_PMAP_ID")]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.x.XCloseDisplay(self.display)
+
+    def picture(self):
+        """The id of the picture shown now, or None."""
+        C = ctypes
+        kind, form, count, rest = C.c_ulong(), C.c_int(), C.c_ulong(), C.c_ulong()
+        data = C.c_void_p()
+        self.x.XGetWindowProperty(self.display, self.root, self.atoms[0], 0, 1, 0, self.PIXMAP,
+                                  C.byref(kind), C.byref(form), C.byref(count), C.byref(rest),
+                                  C.byref(data))
+        value = C.cast(data, C.POINTER(C.c_ulong))[0] if data and count.value else None
+        if data:
+            self.x.XFree(data)
+        return value
+
+    def show(self, image):
+        """Show an RGB image of the size of the root window; None shows black."""
+        x, display, root, old = self.x, self.display, self.root, self.picture()
+        if image is None:
+            x.XSetWindowBackground(display, root, 0)
+            for atom in self.atoms:
+                x.XDeleteProperty(display, root, atom)
+        else:
+            depth, (width, height) = x.XDefaultDepth(display, self.screen), image.size
+            if depth not in self.TRUE_COLOUR_DEPTHS:
+                raise RuntimeError(f"cannot show a picture on a {depth}-bit screen")
+            pixels = image.tobytes("raw", "BGRX")
+            pixmap = x.XCreatePixmap(display, root, width, height, depth)
+            frame = x.XCreateImage(display, x.XDefaultVisual(display, self.screen), depth, 2, 0,
+                                   pixels, width, height, 32, width * 4)          # 2: ZPixmap
+            x.XPutImage(display, pixmap, x.XCreateGC(display, pixmap, 0, None), frame,
+                        0, 0, 0, 0, width, height)
+            x.XFree(frame)             # the structure only; the pixels belong to Python
+            x.XSetWindowBackgroundPixmap(display, root, pixmap)
+            for atom in self.atoms:
+                x.XChangeProperty(display, root, atom, self.PIXMAP, 32, 0,
+                                  ctypes.byref(ctypes.c_ulong(pixmap)), 1)
+            x.XSetCloseDownMode(display, 1)       # RetainPermanent: outlives this program
+        x.XClearWindow(display, root)
+        if old is not None:
+            x.XKillClient(display, old)
+        x.XSync(display, 0)
+
+
+def paint_black():
+    with RootWindow() as root:
+        root.show(None)
+
+
+def configured_fit(config):
+    """How the selected wallpaper is fitted, or None to decide by its edges."""
+    try:
+        fit = json.loads(config.read_text())["fit"]
+    except (FileNotFoundError, KeyError, ValueError, TypeError):
+        return None
+    return fit if fit in FITS else None
+
+
+def save_config(config, path, fit=None):
+    config.parent.mkdir(parents=True, exist_ok=True)
+    value = {"path": None if path is None else str(path)}
+    if fit is not None:
+        value["fit"] = fit
+    descriptor, temporary = tempfile.mkstemp(prefix=".wallpaper-", dir=config.parent)
+    try:
+        with os.fdopen(descriptor, "w") as output:
+            json.dump(value, output, ensure_ascii=False)
+            output.write("\n")
+        os.replace(temporary, config)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def cache_directory():
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "dwm-wallpaper"
+
+
+CACHE_NAME = re.compile(r"gif-[0-9a-f]{64}(-hevc444)?\.mp4")
+ENCODE_TIMEOUT = 300
+# Darkest-edge test for 1:1 letterboxing: GIF dithering keeps "black" low, not 0.
+EDGE_STRIP = 4
+EDGE_LIMIT = 24
+
+
+def playback_file(path):
+    # Decode GIF once on selection; VA-API can then play the same animation cheaply.
+    # HEVC 4:4:4 keeps full colour resolution: 4:2:0 smeared thin red lines and
+    # text on black. Intel VA-API decodes the HEVC Range Extension profile.
+    if path.suffix.lower() != ".gif" or shutil.which("ffmpeg") is None:
+        return path
+    with path.open("rb") as source:
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+    cache = cache_directory()
+    cache.mkdir(parents=True, exist_ok=True)
+    target = cache / f"gif-{digest}-hevc444.mp4"
+    if target.is_file() and target.stat().st_size:
+        return target
+    descriptor, temporary = tempfile.mkstemp(prefix=".encoding-", suffix=".mp4", dir=cache)
+    os.close(descriptor)
+    try:
+        result = subprocess.run([
+            "/usr/bin/nice", "-n", "10", "/usr/bin/ffmpeg", "-nostdin", "-y",
+            "-hide_banner", "-loglevel", "error", "-i", str(path), "-an",
+            "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx265",
+            "-preset", "medium", "-crf", "4", "-pix_fmt", "yuv444p", "-tag:v", "hvc1",
+            "-x265-params", "log-level=error:pools=4",
+            "-fps_mode", "vfr", "-movflags", "+faststart", temporary,
+        ], capture_output=True, text=True, timeout=ENCODE_TIMEOUT)
+        if result.returncode:
+            raise RuntimeError(result.stderr.strip())
+        os.replace(temporary, target)
+        return target
+    except (OSError, subprocess.TimeoutExpired, RuntimeError) as error:
+        print(f"dwm-wallpaper: using original GIF: {error}", file=sys.stderr)
+        return path
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def prune_cache(current):
+    for path in cache_directory().glob("gif-*.mp4"):
+        if path != current and CACHE_NAME.fullmatch(path.name):
+            path.unlink()
+
+
+def black_edges(pixels, width, height, strip=EDGE_STRIP, limit=EDGE_LIMIT):
+    """True when every outer strip of a grey frame is (near) black."""
+    if width <= 2 * strip or height <= 2 * strip or len(pixels) < width * height:
+        return False
+    rows = [pixels[y * width:(y + 1) * width]
+            for y in (*range(strip), *range(height - strip, height))]
+    columns = [pixels[y * width + x] for y in range(height)
+               for x in (*range(strip), *range(width - strip, width))]
+    return max(max(row) for row in rows) <= limit and max(columns) <= limit
+
+
+def fit_mode(path):
+    """Panscan for mpv: 0 shows art with black edges 1:1 (bars blend in, no
+    scaling blur); anything else keeps the old fill-and-crop behaviour."""
+    try:
+        probe = subprocess.run([
+            "/usr/bin/ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", str(path),
+        ], capture_output=True, text=True, timeout=10, check=True)
+        width, height = (int(value) for value in probe.stdout.split()[0].split("x"))
+        frame = subprocess.run([
+            "/usr/bin/ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-i", str(path), "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-",
+        ], capture_output=True, timeout=10, check=True).stdout
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return "1"
+    return "0" if black_edges(frame, width, height) else "1"
+
+
+# Read by the login screen (login-ui, as _greetd) and by the lock screen
+# (saver-lock-plain, auth_x11_plain). Their directories belong to the user,
+# so no root is needed to change them; the files must stay world-readable.
+BACKGROUNDS = {
+    "login": Path("/usr/local/share/login-screen/background.png"),
+    "lock": Path("/usr/local/share/lock-screen/background.png"),
+}
+DEFAULT_BLUR = 4  # Gaussian radius at 1920 px wide; 0 = sharp
+DEFAULT_DIM = 55  # percent of the brightness taken away
+MAX_BLUR = 50
+MAX_DIM = 100
+FITS = ("fill", "contain")
+LOGIN_UI = Path("/usr/local/libexec/greetd/login-ui")
+# A login or lock background that moves: one PNG chunk of this type per frame,
+# after the picture: milliseconds (32 bit big-endian), then a JPEG. Read by
+# login-ui and by the lock screen (lock_anim.h).
+FRAME_CHUNK = b"frAm"
+FRAME_RATE = 30                 # frames per second, at most
+ANIMATION_SECONDS = 30          # longer ones start again from here
+ANIMATION_BYTES = 32 * 1024 * 1024
+
+
+def screen_size():
+    """Size of the primary monitor, else of the first one, else 1920x1200."""
+    try:
+        listing = subprocess.run(["/usr/bin/xrandr", "--current"], capture_output=True,
+                                 text=True, timeout=5, check=True).stdout
+        match = (re.search(r" connected primary (\d+)x(\d+)\+", listing)
+                 or re.search(r" connected (\d+)x(\d+)\+", listing))
+        if match:
+            return int(match[1]), int(match[2])
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return 1920, 1200
+
+
+def monitors():
+    """Width, height and position of every connected monitor."""
+    listing = subprocess.run(["/usr/bin/xrandr", "--current"], capture_output=True,
+                             text=True, timeout=5, check=True).stdout
+    return [tuple(map(int, found)) for found in
+            re.findall(r" connected (?:primary )?(\d+)x(\d+)\+(\d+)\+(\d+)", listing)]
+
+
+def desktop_picture(path, panscan, size):
+    """The whole desktop: the picture on every monitor, as mpv would fit it."""
+    from PIL import Image, ImageOps
+    picture, desktop = first_frame(path), Image.new("RGB", size)
+    resize = ImageOps.fit if panscan == "1" else ImageOps.pad
+    try:
+        places = monitors()
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"dwm-wallpaper: monitors unknown, using the whole screen: {error}", file=sys.stderr)
+        places = []
+    for width, height, left, top in places or [(*size, 0, 0)]:
+        desktop.paste(resize(picture, (width, height), Image.Resampling.LANCZOS), (left, top))
+    return desktop
+
+
+def as_rgb(image):
+    """Turned the way the camera noted, and on black where it is transparent."""
+    from PIL import Image, ImageOps
+    image = ImageOps.exif_transpose(image)
+    if image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info:
+        image = image.convert("RGBA")
+        black = Image.new("RGBA", image.size, (0, 0, 0, 255))
+        image = Image.alpha_composite(black, image)
+    return image.convert("RGB")
+
+
+def all_frames(path):
+    """Every frame of an animation or video as (RGB picture, milliseconds);
+    nothing for a still picture."""
+    from PIL import Image, ImageSequence
+    try:
+        image = Image.open(path)
+    except OSError:
+        image = None            # a video, or a format Pillow cannot read
+    if image is not None:
+        with image:
+            if getattr(image, "is_animated", False):
+                for frame in ImageSequence.Iterator(image):
+                    # Like mpv and the browsers: no delay worth the name means 100 ms.
+                    shown = frame.info.get("duration") or 0
+                    yield as_rgb(frame), shown if shown >= 20 else 100
+        return
+    if path.suffix.lower() in STILL_SUFFIXES:
+        return
+    probe = subprocess.run([
+        "/usr/bin/ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=avg_frame_rate", "-of", "csv=p=0", str(path),
+    ], capture_output=True, text=True, timeout=10)
+    try:
+        top, bottom = probe.stdout.strip().strip(",").split("/")
+        rate = min(int(top) / int(bottom), FRAME_RATE)
+    except (ValueError, ZeroDivisionError):
+        rate = FRAME_RATE
+    with subprocess.Popen([
+        "/usr/bin/ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-i", str(path), "-t", str(ANIMATION_SECONDS + 1), "-vf", f"fps={rate:.6f}",
+        "-f", "image2pipe", "-c:v", "ppm", "-",
+    ], stdout=subprocess.PIPE) as player:
+        try:
+            while (magic := player.stdout.readline()) == b"P6\n":
+                size = tuple(map(int, player.stdout.readline().split()))
+                player.stdout.readline()
+                pixels = player.stdout.read(size[0] * size[1] * 3)
+                yield Image.frombytes("RGB", size, pixels), 1000 / rate
+        finally:
+            if player.poll() is None and magic:
+                player.kill()           # the reader has enough
+
+
+def paced(frames):
+    """The frames at FRAME_RATE or below: what is too short to matter is left out
+    and its time goes to the frame before it."""
+    shortest = 1000 / FRAME_RATE - 1
+    kept, shown = None, 0
+    for picture, time_shown in frames:
+        if kept is None or shown >= shortest:
+            if kept is not None:
+                yield kept, shown
+            kept, shown = picture, 0
+        shown += time_shown
+    if kept is not None:
+        yield kept, shown
+
+
+def styled(picture, size, look, radius):
+    """The picture at this size, blurred and dimmed."""
+    from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+    resize = ImageOps.pad if look["fit"] == "contain" else ImageOps.fit
+    picture = resize(picture, size, Image.Resampling.LANCZOS)
+    if radius > 0:
+        picture = picture.filter(ImageFilter.GaussianBlur(radius))
+    return ImageEnhance.Brightness(picture).enhance((100 - look["dim"]) / 100)
+
+
+def render_frames(path, look, screen):
+    """The chunks for an animated background, and how long it plays in seconds.
+    Frames are stored at half the size when that loses nothing: when they are
+    blurred anyway, or when the file is that small itself."""
+    from concurrent.futures import ThreadPoolExecutor
+    radius = look["blur"] * screen[0] / 1920
+
+    def encode(picture):
+        scales = [screen[0] / picture.width, screen[1] / picture.height]
+        enlarged = min(scales) if look["fit"] == "contain" else max(scales)
+        half = radius >= 2 or enlarged >= 2
+        size = tuple(max(1, round(side / 2)) for side in screen) if half else screen
+        output = io.BytesIO()
+        styled(picture, size, look, radius / 2 if half else radius).save(
+            output, "JPEG", quality=92, subsampling=0)
+        return output.getvalue()
+
+    chunks, played, size, cut = [], 0.0, 0, False
+    workers = min(8, os.cpu_count() or 1)
+    with ThreadPoolExecutor(workers) as pool, contextlib.closing(all_frames(path)) as source:
+        waiting = collections.deque()       # few at a time: raw frames are large
+        frames = paced(source)
+        while True:
+            while len(waiting) < 2 * workers and (item := next(frames, None)) is not None:
+                waiting.append((pool.submit(encode, item[0]), item[1]))
+            if not waiting:
+                break
+            job, shown = waiting.popleft()
+            jpeg = job.result()
+            if played >= ANIMATION_SECONDS * 1000 or size + len(jpeg) > ANIMATION_BYTES:
+                cut = True
+                break
+            # Whole milliseconds without drifting from the file's own timing.
+            whole = round(played + shown) - round(played)
+            chunks.append(struct.pack(">I", whole) + jpeg)
+            played += shown
+            size += len(jpeg)
+    if len(chunks) < 2:
+        return [], 0
+    if cut:
+        print(f"dwm-wallpaper: {path.name} is long; the login and lock screens play "
+              f"its first {played / 1000:.0f} seconds")
+    return chunks, played / 1000
+
+
+def first_frame(path):
+    """The picture, or one frame of an animation or video, as RGB."""
+    from PIL import Image
+    try:
+        with Image.open(path) as image:
+            return as_rgb(image)
+    except (OSError, ValueError):
+        pass
+    # Videos and formats Pillow cannot read: one frame through ffmpeg, a
+    # second in (clips often fade in from black), else the first one.
+    for offset in ("1", "0"):
+        try:
+            result = subprocess.run([
+                "/usr/bin/ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-ss", offset, "-i", str(path), "-frames:v", "1",
+                "-f", "image2pipe", "-vcodec", "png", "-",
+            ], capture_output=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            continue
+        if result.returncode == 0 and result.stdout:
+            return Image.open(io.BytesIO(result.stdout)).convert("RGB")
+    raise RuntimeError(f"Cannot read a frame from {path}")
+
+
+def number(name, limit):
+    """Argument type: a number from 0 to limit."""
+    def convert(text):
+        try:
+            value = float(text)
+        except ValueError:
+            value = -1
+        if not 0 <= value <= limit:
+            raise argparse.ArgumentTypeError(f"{name} must be a number from 0 to {limit}")
+        return value
+    return convert
+
+
+blur_value = number("blur", MAX_BLUR)
+dim_value = number("dim", MAX_DIM)
+
+
+def render_background(path, look):
+    """A login or lock background from path (None: plain black), as a picture
+    and its extra fields: how it was made and, if it moves, its frames."""
+    from PIL import Image, PngImagePlugin
+    size = screen_size()
+    info = PngImagePlugin.PngInfo()
+    if path is None:
+        image = Image.new("RGB", size)
+    else:
+        image = styled(first_frame(path), size, look, look["blur"] * size[0] / 1920)
+        chunks, seconds = render_frames(path, look, size)
+        for chunk in chunks:
+            info.add(FRAME_CHUNK, chunk, after_idat=True)
+        if chunks:
+            info.add_text("Loop", f"{seconds:.1f}")
+    info.add_text("Source", "black" if path is None else str(path))
+    info.add_text("Blur", f"{look['blur']:g}")
+    info.add_text("Dim", f"{look['dim']:g}")
+    info.add_text("Fit", look["fit"])
+    return image, info
+
+
+def write_public(target, write):
+    """Replace target in one step with what write(stream) produces."""
+    descriptor, temporary = tempfile.mkstemp(prefix=".background-", suffix=".png",
+                                             dir=target.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            write(output)
+        os.chmod(temporary, 0o644)  # the login screen reads it as _greetd
+        os.replace(temporary, target)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def save_background(rendered, target):
+    image, info = rendered
+    write_public(target, lambda output: image.save(output, "PNG", pnginfo=info))
+
+
+def background_text(target):
+    """The text fields of a background: {} when unreadable, None when missing."""
+    try:
+        from PIL import Image
+        with Image.open(target) as image:
+            return dict(image.text)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {}
+
+
+def background_look(text):
+    """Blur, dim and fit from the text fields, where they are recorded."""
+    look = {}
+    for name, key, convert in (("blur", "Blur", blur_value), ("dim", "Dim", dim_value)):
+        try:
+            look[name] = convert(text[key])
+        except (KeyError, argparse.ArgumentTypeError):
+            pass
+    if text.get("Fit") in FITS:
+        look["fit"] = text["Fit"]
+    return look
+
+
+def describe_look(look):
+    parts = [f"{name} {look[name]:g}" for name in ("blur", "dim") if name in look]
+    if look.get("fit") == "contain":
+        parts.append("contain")
+    if look.get("loop"):
+        parts.append(f"{look['loop']} s loop")
+    return f" ({', '.join(parts)})" if parts else ""
+
+
+def describe_background(target, missing):
+    text = background_text(target)
+    if text is None:
+        return missing
+    source = text.get("Source", "unknown")
+    if source == "black":
+        return source
+    return source + describe_look({**background_look(text), "loop": text.get("Loop")})
+
+
+def check_readable(path):
+    if path is not None and (not path.is_file() or not os.access(path, os.R_OK)):
+        raise RuntimeError(f"Wallpaper file not readable: {path}")
+
+
+def check_folders(names):
+    """Login and lock backgrounds are written as the user."""
+    for name in names:
+        folder = BACKGROUNDS[name].parent
+        if not folder.is_dir() or not os.access(folder, os.W_OK):
+            raise RuntimeError(f"Cannot write to {folder}. Make it yours once:\n"
+                               f"  sudo install -d -o \"$USER\" {folder}")
+
+
+def plan_background(name, file, options, config, keep=False):
+    """The picture and the look a screen gets. Without a file it keeps its
+    picture when there are options (or keep is set), else it takes the
+    desktop wallpaper."""
+    target = BACKGROUNDS[name]
+    if name == "lock" and not target.exists():
+        target = BACKGROUNDS["login"]  # what the lock shows until it has its own
+    text = background_text(target)
+    look = {"blur": DEFAULT_BLUR, "dim": DEFAULT_DIM, "fit": "fill"}
+    look.update(background_look(text or {}))
+    if file is not None:
+        path = file
+    elif (options or keep) and text is not None:
+        source = text.get("Source")
+        if source is None:
+            raise RuntimeError(f"No picture recorded in {target}; give a FILE")
+        path = None if source == "black" else Path(source)
+    else:
+        path = configured_file(config)
+        file = path
+    if file is not None:
+        look["fit"] = "fill"
+    look.update(options)
+    check_readable(path)
+    return path, look
+
+
+def set_backgrounds(plans):
+    """Render every picture first, so that all screens change or none does."""
+    rendered, done = {}, []
+    for name, plan in plans.items():
+        same = [picture for other, picture in done if other == plan]
+        rendered[name] = same[0] if same else render_background(*plan)
+        done.append((plan, rendered[name]))
+    for name, picture in rendered.items():
+        save_background(picture, BACKGROUNDS[name])
+        path, look = plans[name]
+        print(f"{name.capitalize()} background saved: "
+              + ("black" if path is None else f"{path}{describe_look(look)}"))
+
+
+def undo_file():
+    return (Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+            / "dwm-wallpaper/undo.json")
+
+
+def snapshot(config):
+    """Everything the commands can change. The backgrounds are kept as files,
+    so undo works even when their pictures are gone."""
+    desktop = configured_file(config)
+    state = {"desktop": None if desktop is None else str(desktop),
+             "fit": configured_fit(config)}
+    for name, target in BACKGROUNDS.items():
+        try:
+            state[name] = base64.b64encode(target.read_bytes()).decode()
+        except FileNotFoundError:
+            state[name] = None
+    return state
+
+
+@contextlib.contextmanager
+def undoable(config):
+    """Remember the state before a command, if the command changes it."""
+    before = snapshot(config)
+    try:
+        yield
+    finally:
+        if snapshot(config) != before:
+            target = undo_file()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            descriptor, temporary = tempfile.mkstemp(prefix=".undo-", dir=target.parent)
+            try:
+                with os.fdopen(descriptor, "w") as output:
+                    json.dump(before, output)
+                os.replace(temporary, target)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+
+
+def undo(config, runtime, endpoint):
+    try:
+        previous = json.loads(undo_file().read_text())
+    except FileNotFoundError:
+        raise RuntimeError("Nothing to undo") from None
+    current = snapshot(config)
+    if previous == current:
+        raise RuntimeError("Nothing to undo")
+    if (previous["desktop"], previous["fit"]) != (current["desktop"], current["fit"]):
+        if previous["desktop"] is None:
+            show_black(config, endpoint)
+        else:
+            path = Path(previous["desktop"])
+            check_readable(path)
+            show_desktop(config, runtime, endpoint, path, previous["fit"], save=True)
+    for name, target in BACKGROUNDS.items():
+        if previous[name] == current[name]:
+            continue
+        if previous[name] is None:
+            target.unlink(missing_ok=True)
+        else:
+            data = base64.b64decode(previous[name])
+            write_public(target, lambda output, data=data: output.write(data))
+        print(f"{name.capitalize()} background restored: "
+              + describe_background(target, "none of its own"))
+
+
+def show_preview(name, path, look, runtime):
+    """Show the login or lock screen with this background, full screen. It is
+    the login screen's own code (the lock has the same layout) with greetd and
+    the power buttons taken out; any key or click closes it."""
+    if not os.environ.get("DISPLAY"):
+        raise RuntimeError("preview needs a running desktop")
+    if not LOGIN_UI.is_file():
+        raise RuntimeError(f"preview needs {LOGIN_UI}")
+    # As the real login screen: its own look, not the desktop's GTK theme.
+    os.environ.update(GTK_THEME="Adwaita:dark", NO_AT_BRIDGE="1")
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("login_ui", str(LOGIN_UI))
+    ui = importlib.util.module_from_spec(importlib.util.spec_from_loader("login_ui", loader))
+    sys.dont_write_bytecode = True
+    loader.exec_module(ui)
+    Gtk, Gdk = ui.Gtk, ui.Gdk
+
+    class NoGreetd:
+        """Asks for a password like greetd; nothing is ever sent anywhere."""
+
+        def __init__(self, _path):
+            pass
+
+        def request(self, message):
+            if message.get("type") == "create_session":
+                return {"type": "auth_message", "auth_message_type": "secret",
+                        "auth_message": "Password:"}
+            return {"type": "success"}
+
+    class Preview(ui.LoginScreen):
+        def on_power_key(self, _widget, _event):  # every key press comes here first
+            Gtk.main_quit()
+            return True
+
+        def on_power(self, *_args):
+            pass
+
+        def show_other(self, on):
+            super().show_other(on)
+            if name == "lock":  # the lock screen has no such button
+                self.other_button.hide()
+
+    ui.Greetd = NoGreetd
+    with tempfile.TemporaryDirectory(prefix="dwm-wallpaper-", dir=runtime) as folder:
+        picture = Path(folder) / "background.png"
+        save_background(render_background(path, look), picture)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(ui.CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        window = Preview(argparse.Namespace(
+            socket=None, command="true", session_wrapper="", background=str(picture),
+            power_command="/bin/true"))
+        window.set_title(f"dwm-wallpaper preview: {name}")
+        # Over everything, so that a click never reaches a button.
+        cover = Gtk.EventBox()
+        cover.set_visible_window(False)
+        cover.set_above_child(True)
+        cover.connect("button-press-event", lambda *_args: Gtk.main_quit())
+        window.get_child().add_overlay(cover)
+        window.fullscreen()
+        window.show_all()
+        window.choose(window.cards[0].login)
+        try:
+            Gtk.main()
+        except KeyboardInterrupt:
+            pass
+
+
+STARTUP_TIMEOUT = 30
+STARTUP_ATTEMPTS = 2
+
+
+STILL_SUFFIXES = frozenset((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif",
+                            ".tiff", ".avif", ".jxl"))
+
+
+def is_still(path):
+    """A picture without animation: it needs no player."""
+    if path.suffix.lower() not in STILL_SUFFIXES:
+        return False
+    from PIL import Image
+    try:
+        with Image.open(path) as image:
+            return not getattr(image, "is_animated", False)
+    except (OSError, ValueError):
+        return True         # a format Pillow cannot read; first_frame uses ffmpeg
+
+
+# mpv frame timing. Clips are synced to the display and blended with oversample:
+# a 50 fps clip on the 60 Hz panel otherwise holds every fifth frame for two
+# refreshes (judder). The panel's refresh rate is never changed.
+MOTION = {"video-sync": "display-resample", "interpolation": True, "tscale": "oversample"}
+
+
+def wait_for_file(endpoint, path=None, child=None):
+    # Cold GPU/session startup may take longer than eight seconds. This runs
+    # in autostart's background job, never in the window manager's startup path.
+    deadline = time.monotonic() + STARTUP_TIMEOUT
+    while time.monotonic() < deadline:
+        if child is not None and child.poll() is not None:
+            raise RuntimeError("Wallpaper player exited before becoming ready")
+        try:
+            if ((path is None or request(endpoint, ["get_property", "path"]) == str(path))
+                    and request(endpoint, ["get_property", "video-params"])
+                    and request(endpoint, ["get_property", "vo-configured"])
+                    and not request(endpoint, ["get_property", "idle-active"])):
+                return
+        except (OSError, ValueError, RuntimeError):
+            pass
+        time.sleep(0.1)
+    raise RuntimeError(f"Wallpaper did not become ready within {STARTUP_TIMEOUT}s")
+
+
+def stop_player(child):
+    # This is our newly created process group, not any other desktop player.
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        child.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        child.wait()
+
+
+def start(runtime, endpoint, path, panscan="1"):
+    with (runtime / "dwm-wallpaper.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # A held lock is not proof that mpv has finished initializing.
+            wait_for_file(endpoint)
+            return
+        command = [
+            "/usr/bin/nice", "-n", "10", "/usr/local/bin/xwinwrap",
+            "-ovr", "-ni", "-nf", "-b", "-s", "-st", "-sp", "-fdt",
+            "-pause-hidden", str(endpoint), "--",
+            "/usr/bin/mpv", "-wid", "WID", "--no-config", "--load-scripts=no",
+            "--profile=fast", "--vo=gpu", "--gpu-api=opengl", "--gpu-context=x11egl",
+            "--hwdec=auto-safe",
+            "--video-sync=" + MOTION["video-sync"],
+            "--interpolation=" + ("yes" if MOTION["interpolation"] else "no"),
+            "--tscale=" + MOTION["tscale"],
+            "--vd-lavc-threads=1", "--scale=bilinear", "--dscale=bilinear",
+            "--dither-depth=no", "--cache=no", "--no-audio", "--no-sub",
+            "--loop-file=inf", "--image-display-duration=inf", "--keep-open=yes",
+            "--panscan=" + panscan, "--osc=no", "--osd-level=0", "--terminal=yes",
+            "--msg-level=all=error",
+            "--input-default-bindings=no", "--input-vo-keyboard=no",
+            "--input-cursor=no", "--input-cursor-passthrough=yes",
+            "--input-terminal=no", "--cursor-autohide=no", "--stop-screensaver=no",
+            "--input-ipc-server=" + str(endpoint), "--", str(path),
+        ]
+        # Only xwinwrap/mpv remain resident; their inherited lock prevents duplicates.
+        for attempt in range(STARTUP_ATTEMPTS):
+            endpoint.unlink(missing_ok=True)
+            # Errors reach the existing session log. No separate log/cache
+            # file or permanent watchdog is created.
+            child = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                     stdout=sys.stderr, stderr=sys.stderr,
+                                     start_new_session=True, pass_fds=(lock.fileno(),))
+            try:
+                wait_for_file(endpoint, path, child)
+                return
+            except RuntimeError as error:
+                stop_player(child)
+                endpoint.unlink(missing_ok=True)
+                if attempt + 1 == STARTUP_ATTEMPTS:
+                    raise
+                print(f"dwm-wallpaper: {error}; retrying once", file=sys.stderr)
+                time.sleep(1)
+
+
+def stopped_mark(runtime):
+    """Holds the session in which "stop" was used, so that "resume" respects it."""
+    return runtime / "dwm-wallpaper.stopped"
+
+
+def stopped(runtime):
+    try:
+        return stopped_mark(runtime).read_text() == os.environ.get("XDG_SESSION_ID", "")
+    except FileNotFoundError:
+        return False
+
+
+def stop_playing(endpoint):
+    try:
+        request(endpoint, ["quit"])
+    except (FileNotFoundError, ConnectionRefusedError):
+        pass                # no player runs
+
+
+def watch_player(runtime):
+    """Let dwm-services watch the player that runs now."""
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(2)
+        try:
+            client.connect(str(runtime / "dwm-services.sock"))
+        except (FileNotFoundError, ConnectionRefusedError):
+            return          # it is not up yet and will look for the player itself
+        client.sendall(b'{"do": "look", "name": "wallpaper"}')
+        client.recv(4096)
+
+
+def show_black(config, endpoint):
+    paint_black()
+    stop_playing(endpoint)
+    save_config(config, None)
+    print("Wallpaper saved: black")
+    prune_cache(None)
+
+
+def show_desktop(config, runtime, endpoint, path, fit, save):
+    stopped_mark(runtime).unlink(missing_ok=True)
+    playback = playback_file(path)
+    panscan = {"fill": "1", "contain": "0"}.get(fit) or fit_mode(playback)
+    if is_still(path):
+        with RootWindow() as root:
+            root.show(desktop_picture(path, panscan, root.size))
+        stop_playing(endpoint)      # after painting, so nothing flashes
+    else:
+        play(runtime, endpoint, playback, panscan, save)
+    if save:
+        save_config(config, path, fit)
+        print(f"Wallpaper saved: {path}" + (f" ({fit})" if fit else ""))
+        prune_cache(playback)
+
+
+def play(runtime, endpoint, playback, panscan, change):
+    start(runtime, endpoint, playback, panscan)
+    if change:
+        if request(endpoint, ["get_property", "path"]) != str(playback):
+            request(endpoint, ["loadfile", str(playback), "replace"])
+        wait_for_file(endpoint, playback)
+    # An already running player keeps its old fit otherwise.
+    request(endpoint, ["set_property", "panscan", float(panscan)])
+    paint_black()                   # frees the still picture behind the player
+    watch_player(runtime)
+
+
+def show_status(config, endpoint):
+    selected = configured_file(config)
+    fit = configured_fit(config)
+    working = True
+    try:
+        actual = request(endpoint, ["get_property", "path"])
+    except (FileNotFoundError, ConnectionRefusedError):
+        if selected is None:
+            actual = "nothing (plain black)"
+        elif is_still(selected):
+            with RootWindow() as root:
+                working = root.picture() is not None
+            actual = "still picture, no player needed" if working else "nothing (the picture is not shown)"
+        else:
+            working, actual = False, "nothing (the player is not running)"
+    login = describe_background(BACKGROUNDS["login"], "missing (plain black)")
+    lock = describe_background(BACKGROUNDS["lock"],
+                               "same as login (no lock background of its own)")
+    print(f"Selected: {selected or 'black'}" + (f" ({fit})" if selected and fit else "")
+          + f"\nPlaying: {actual}\nLogin: {login}\nLock: {lock}")
+    return working
+
+
+# What each command takes: the most arguments, and the options.
+LOOK = ("blur", "dim", "fit")
+ACTIONS = {
+    "start": (1, ()), "set": (1, ("fit",)), "desktop": (1, ("fit",)), "login": (1, LOOK),
+    "lock": (1, LOOK), "all": (1, LOOK), "blur": (1, ()), "dim": (1, ()),
+    "preview": (2, LOOK), "undo": (0, ()), "status": (0, ()), "black": (0, ()),
+    "stop": (0, ()),
+    "resume": (0, ()),  # for dwm-services: at login, and when the player ended
+}
+
+
+def parse_arguments():
+    """The action, its file (or None), the options given, and the screen to preview."""
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        usage="%(prog)s [-h] [ACTION] [FILE or N] [--blur N] [--dim N] [--fit fill|contain]")
+    parser.add_argument("action", choices=ACTIONS, nargs="?", default="start",
+                        help=argparse.SUPPRESS)
+    parser.add_argument("arguments", nargs="*", help=argparse.SUPPRESS)
+    parser.add_argument("--blur", type=blur_value, help=argparse.SUPPRESS)
+    parser.add_argument("--dim", type=dim_value, help=argparse.SUPPRESS)
+    parser.add_argument("--fit", choices=FITS, help=argparse.SUPPRESS)
+    args = parser.parse_intermixed_args()
+    action, rest = args.action, args.arguments
+    limit, allowed = ACTIONS[action]
+    options = {name: getattr(args, name) for name in LOOK if getattr(args, name) is not None}
+    for name in options:
+        if name not in allowed:
+            parser.error(f"--{name} does not go with {action}")
+    screen = None
+    if action == "preview":
+        if not rest or rest[0] not in BACKGROUNDS:
+            parser.error("preview needs a screen: login or lock")
+        screen = rest[0]
+    if len(rest) > limit:
+        parser.error(f"too many arguments for {action}"
+                     + (" (put a name with spaces in quotes)" if limit else ""))
+    if action in ("blur", "dim"):
+        try:
+            options[action] = number(action, {"blur": MAX_BLUR, "dim": MAX_DIM}[action])(
+                rest[0] if rest else "")
+        except argparse.ArgumentTypeError as error:
+            parser.error(str(error))
+        return action, None, options, None
+    if screen:
+        rest = rest[1:]
+    file = Path(rest[0]).expanduser().resolve() if rest else None
+    if file is None and (action == "all" or action in ("set", "desktop") and not options):
+        parser.error(f"{action} requires a local image, GIF or video path")
+    return action, file, options, screen
+
+
+def main():
+    action, file, options, screen = parse_arguments()
+    os.umask(0o077)
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "dwm-desktop/wallpaper.json"
+    endpoint = runtime / "dwm-wallpaper.sock"
+    try:
+        check_readable(file)
+        if action == "preview":
+            path, look = plan_background(screen, file, options, config, keep=True)
+            print(f"Preview of {screen}: {path or 'black'}{describe_look(look)}")
+            show_preview(screen, path, look, runtime)
+            if file or options:
+                command = ["dwm-wallpaper", screen] + ([str(file)] if file else [])
+                for name, value in options.items():
+                    command += [f"--{name}", value if name == "fit" else f"{value:g}"]
+                print(f"Nothing was changed. To use it:\n  {shlex.join(command)}")
+            return 0
+        with (runtime / "dwm-wallpaper-control.lock").open("a") as control:
+            fcntl.flock(control, fcntl.LOCK_EX)
+            if action == "status":
+                return 0 if show_status(config, endpoint) else 1
+            elif action == "stop":
+                stopped_mark(runtime).write_text(os.environ.get("XDG_SESSION_ID", ""))
+                paint_black()
+                stop_playing(endpoint)
+            elif action == "resume" and stopped(runtime):
+                pass
+            elif action in ("start", "resume"):
+                path = file or configured_file(config)
+                if action == "resume" and path is not None and is_still(path):
+                    with RootWindow() as root:
+                        if root.picture() is not None:
+                            return 0        # already shown
+                if path is None:
+                    paint_black()
+                else:
+                    show_desktop(config, runtime, endpoint, path,
+                                 None if file else configured_fit(config), save=False)
+            else:
+                with undoable(config):
+                    if action == "undo":
+                        undo(config, runtime, endpoint)
+                    elif action == "black":
+                        show_black(config, endpoint)
+                    elif action in BACKGROUNDS:
+                        check_folders([action])
+                        set_backgrounds({action: plan_background(action, file, options, config)})
+                    elif action in ("blur", "dim"):
+                        screens = [name for name, target in BACKGROUNDS.items() if target.exists()]
+                        if not screens:
+                            raise RuntimeError("No login or lock background to change")
+                        set_backgrounds({name: plan_background(name, None, options, config)
+                                         for name in screens})
+                    else:  # desktop, set, all
+                        path = file or configured_file(config)
+                        if path is None:
+                            raise RuntimeError("The desktop is black; give a FILE")
+                        plans = {}
+                        if action == "all":
+                            check_folders(BACKGROUNDS)
+                            plans = {name: plan_background(name, file, options, config)
+                                     for name in BACKGROUNDS}
+                            first_frame(file)  # fail before anything changes
+                        show_desktop(config, runtime, endpoint, path, options.get("fit"), save=True)
+                        set_backgrounds(plans)
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"dwm-wallpaper: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
