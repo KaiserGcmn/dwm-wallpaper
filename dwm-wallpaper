@@ -24,6 +24,12 @@ Options for login, lock, all and preview:
   --fit fill|contain    fill the screen and crop, or show the whole picture
                         with black bars; also for desktop
 
+Options for desktop and all:
+  --powersave           a GIF or video pauses while any window is open, not
+                        only while windows cover it completely; it stays on
+                        for the next wallpapers
+  --no-powersave        turn that off again
+
 With an option and no FILE, a screen keeps its picture. Without both, login and
 lock use the desktop wallpaper (one frame of a GIF or video). Blur and dim stay
 when a screen gets a new picture; fit starts over, because it belongs to the
@@ -197,11 +203,24 @@ def configured_fit(config):
     return fit if fit in FITS else None
 
 
-def save_config(config, path, fit=None):
+def configured_powersave(config):
+    """Whether a GIF or video pauses while any window is open."""
+    try:
+        return json.loads(config.read_text()).get("powersave") is True
+    except (FileNotFoundError, ValueError, AttributeError):
+        return False
+
+
+def save_config(config, path, fit=None, powersave=None):
+    """Power saving stays as it is when powersave is None."""
+    if powersave is None:
+        powersave = configured_powersave(config)
     config.parent.mkdir(parents=True, exist_ok=True)
     value = {"path": None if path is None else str(path)}
     if fit is not None:
         value["fit"] = fit
+    if powersave:
+        value["powersave"] = True
     descriptor, temporary = tempfile.mkstemp(prefix=".wallpaper-", dir=config.parent)
     try:
         with os.fdopen(descriptor, "w") as output:
@@ -666,7 +685,7 @@ def snapshot(config):
     so undo works even when their pictures are gone."""
     desktop = configured_file(config)
     state = {"desktop": None if desktop is None else str(desktop),
-             "fit": configured_fit(config)}
+             "fit": configured_fit(config), "powersave": configured_powersave(config)}
     for name, target in BACKGROUNDS.items():
         try:
             state[name] = base64.b64encode(target.read_bytes()).decode()
@@ -702,13 +721,15 @@ def undo(config, runtime, endpoint):
     current = snapshot(config)
     if previous == current:
         raise RuntimeError("Nothing to undo")
-    if (previous["desktop"], previous["fit"]) != (current["desktop"], current["fit"]):
+    powersave = previous.get("powersave", False)     # older undo files have none
+    if ((previous["desktop"], previous["fit"], powersave)
+            != (current["desktop"], current["fit"], current["powersave"])):
         if previous["desktop"] is None:
-            show_black(config, endpoint)
+            show_black(config, endpoint, powersave)
         else:
             path = Path(previous["desktop"])
             check_readable(path)
-            show_desktop(config, runtime, endpoint, path, previous["fit"], save=True)
+            show_desktop(config, runtime, endpoint, path, previous["fit"], True, powersave)
     for name, target in BACKGROUNDS.items():
         if previous[name] == current[name]:
             continue
@@ -852,7 +873,7 @@ def stop_player(child):
         child.wait()
 
 
-def start(runtime, endpoint, path, panscan="1"):
+def start(runtime, endpoint, path, panscan="1", powersave=False):
     with (runtime / "dwm-wallpaper.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -863,7 +884,7 @@ def start(runtime, endpoint, path, panscan="1"):
         command = [
             "/usr/bin/nice", "-n", "10", "/usr/local/bin/xwinwrap",
             "-ovr", "-ni", "-nf", "-b", "-s", "-st", "-sp", "-fdt",
-            "-pause-hidden", str(endpoint), "--",
+            "-pause-hidden", str(endpoint), *(["-pause-windows"] if powersave else []), "--",
             "/usr/bin/mpv", "-wid", "WID", "--no-config", "--load-scripts=no",
             "--profile=fast", "--vo=gpu", "--gpu-api=opengl", "--gpu-context=x11egl",
             "--hwdec=auto-safe",
@@ -900,6 +921,40 @@ def start(runtime, endpoint, path, panscan="1"):
                 time.sleep(1)
 
 
+def player_arguments(endpoint):
+    """The arguments of the xwinwrap that plays on this socket, or None."""
+    marker = str(endpoint).encode()
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            try:
+                words = (entry / "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue        # ended meanwhile
+            if words[0].endswith(b"/xwinwrap") and marker in words:
+                return words
+    return None
+
+
+def match_powersave(runtime, endpoint, powersave):
+    """A running player keeps the pausing it was started with: end it when power
+    saving has changed, so that a new one starts."""
+    running = player_arguments(endpoint)
+    if running is None or (b"-pause-windows" in running) == powersave:
+        return
+    stop_playing(endpoint)
+    # The player holds this lock until it has ended (see start).
+    with (runtime / "dwm-wallpaper.lock").open("a") as lock:
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return          # closing the file frees the lock for start
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    raise RuntimeError("The running wallpaper player did not stop") from None
+                time.sleep(0.05)
+
+
 def stopped_mark(runtime):
     """Holds the session in which "stop" was used, so that "resume" respects it."""
     return runtime / "dwm-wallpaper.stopped"
@@ -931,15 +986,15 @@ def watch_player(runtime):
         client.recv(4096)
 
 
-def show_black(config, endpoint):
+def show_black(config, endpoint, powersave=None):
     paint_black()
     stop_playing(endpoint)
-    save_config(config, None)
+    save_config(config, None, powersave=powersave)
     print("Wallpaper saved: black")
     prune_cache(None)
 
 
-def show_desktop(config, runtime, endpoint, path, fit, save):
+def show_desktop(config, runtime, endpoint, path, fit, save, powersave):
     stopped_mark(runtime).unlink(missing_ok=True)
     playback = playback_file(path)
     panscan = {"fill": "1", "contain": "0"}.get(fit) or fit_mode(playback)
@@ -948,15 +1003,16 @@ def show_desktop(config, runtime, endpoint, path, fit, save):
             root.show(desktop_picture(path, panscan, root.size))
         stop_playing(endpoint)      # after painting, so nothing flashes
     else:
-        play(runtime, endpoint, playback, panscan, save)
+        play(runtime, endpoint, playback, panscan, save, powersave)
     if save:
-        save_config(config, path, fit)
+        save_config(config, path, fit, powersave)
         print(f"Wallpaper saved: {path}" + (f" ({fit})" if fit else ""))
         prune_cache(playback)
 
 
-def play(runtime, endpoint, playback, panscan, change):
-    start(runtime, endpoint, playback, panscan)
+def play(runtime, endpoint, playback, panscan, change, powersave):
+    match_powersave(runtime, endpoint, powersave)
+    start(runtime, endpoint, playback, panscan, powersave)
     if change:
         if request(endpoint, ["get_property", "path"]) != str(playback):
             request(endpoint, ["loadfile", str(playback), "replace"])
@@ -985,16 +1041,19 @@ def show_status(config, endpoint):
     login = describe_background(BACKGROUNDS["login"], "missing (plain black)")
     lock = describe_background(BACKGROUNDS["lock"],
                                "same as login (no lock background of its own)")
+    saving = ("on (a GIF or video pauses while any window is open)" if configured_powersave(config)
+              else "off (a GIF or video pauses while windows cover it completely)")
     print(f"Selected: {selected or 'black'}" + (f" ({fit})" if selected and fit else "")
-          + f"\nPlaying: {actual}\nLogin: {login}\nLock: {lock}")
+          + f"\nPlaying: {actual}\nPower saving: {saving}\nLogin: {login}\nLock: {lock}")
     return working
 
 
 # What each command takes: the most arguments, and the options.
 LOOK = ("blur", "dim", "fit")
 ACTIONS = {
-    "start": (1, ()), "set": (1, ("fit",)), "desktop": (1, ("fit",)), "login": (1, LOOK),
-    "lock": (1, LOOK), "all": (1, LOOK), "blur": (1, ()), "dim": (1, ()),
+    "start": (1, ()), "set": (1, ("fit", "powersave")), "desktop": (1, ("fit", "powersave")),
+    "login": (1, LOOK), "lock": (1, LOOK), "all": (1, LOOK + ("powersave",)),
+    "blur": (1, ()), "dim": (1, ()),
     "preview": (2, LOOK), "undo": (0, ()), "status": (0, ()), "black": (0, ()),
     "stop": (0, ()),
     "resume": (0, ()),  # for dwm-services: at login, and when the player ended
@@ -1002,21 +1061,25 @@ ACTIONS = {
 
 
 def parse_arguments():
-    """The action, its file (or None), the options given, and the screen to preview."""
+    """The action, its file (or None), the look options given, the screen to
+    preview, and power saving (None when not given)."""
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
-        usage="%(prog)s [-h] [ACTION] [FILE or N] [--blur N] [--dim N] [--fit fill|contain]")
+        usage="%(prog)s [-h] [ACTION] [FILE or N] [--blur N] [--dim N] [--fit fill|contain]"
+              " [--powersave]")
     parser.add_argument("action", choices=ACTIONS, nargs="?", default="start",
                         help=argparse.SUPPRESS)
     parser.add_argument("arguments", nargs="*", help=argparse.SUPPRESS)
     parser.add_argument("--blur", type=blur_value, help=argparse.SUPPRESS)
     parser.add_argument("--dim", type=dim_value, help=argparse.SUPPRESS)
     parser.add_argument("--fit", choices=FITS, help=argparse.SUPPRESS)
+    parser.add_argument("--powersave", action=argparse.BooleanOptionalAction,
+                        help=argparse.SUPPRESS)
     args = parser.parse_intermixed_args()
-    action, rest = args.action, args.arguments
+    action, rest, powersave = args.action, args.arguments, args.powersave
     limit, allowed = ACTIONS[action]
     options = {name: getattr(args, name) for name in LOOK if getattr(args, name) is not None}
-    for name in options:
+    for name in list(options) + (["powersave"] if powersave is not None else []):
         if name not in allowed:
             parser.error(f"--{name} does not go with {action}")
     screen = None
@@ -1033,17 +1096,18 @@ def parse_arguments():
                 rest[0] if rest else "")
         except argparse.ArgumentTypeError as error:
             parser.error(str(error))
-        return action, None, options, None
+        return action, None, options, None, None
     if screen:
         rest = rest[1:]
     file = Path(rest[0]).expanduser().resolve() if rest else None
-    if file is None and (action == "all" or action in ("set", "desktop") and not options):
+    if file is None and (action == "all" or action in ("set", "desktop")
+                         and not options and powersave is None):
         parser.error(f"{action} requires a local image, GIF or video path")
-    return action, file, options, screen
+    return action, file, options, screen, powersave
 
 
 def main():
-    action, file, options, screen = parse_arguments()
+    action, file, options, screen, powersave = parse_arguments()
     os.umask(0o077)
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
     config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "dwm-desktop/wallpaper.json"
@@ -1080,7 +1144,8 @@ def main():
                     paint_black()
                 else:
                     show_desktop(config, runtime, endpoint, path,
-                                 None if file else configured_fit(config), save=False)
+                                 None if file else configured_fit(config), False,
+                                 configured_powersave(config))
             else:
                 with undoable(config):
                     if action == "undo":
@@ -1106,8 +1171,15 @@ def main():
                             plans = {name: plan_background(name, file, options, config)
                                      for name in BACKGROUNDS}
                             first_frame(file)  # fail before anything changes
-                        show_desktop(config, runtime, endpoint, path, options.get("fit"), save=True)
+                        # Without a FILE the picture stays, and so does its fit.
+                        fit = options.get("fit", None if file else configured_fit(config))
+                        saving = configured_powersave(config) if powersave is None else powersave
+                        show_desktop(config, runtime, endpoint, path, fit, True, saving)
                         set_backgrounds(plans)
+                        if powersave is not None:
+                            print("Power saving " + ("on: a GIF or video pauses while any window is open"
+                                                     if powersave else
+                                                     "off: a GIF or video pauses while windows cover it completely"))
     except (OSError, ValueError, RuntimeError) as error:
         print(f"dwm-wallpaper: {error}", file=sys.stderr)
         return 1

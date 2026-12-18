@@ -9,9 +9,14 @@ Made for dwm, which draws no desktop of its own. Written in Python; nothing has 
     dwm-wallpaper black                            plain black again
     dwm-wallpaper undo                             take back the last change
     dwm-wallpaper status                           what is set and playing
+    dwm-wallpaper desktop FILE --powersave         pause a GIF or video while any window is open
 
 - A still picture is given to the X server, and the program ends.
 - A GIF or video is played by mpv. It pauses while other windows cover it completely.
+- With `--powersave` it pauses as soon as a program window is shown on it, and plays again on an empty desktop
+  (in dwm: a tag without windows). Panels, docks, notifications and menus such as dmenu do not count. With more than
+  one monitor, a window on any of them pauses it. The setting stays for the next wallpapers until
+  `dwm-wallpaper desktop --no-powersave`.
 - A GIF is converted to a video once, in `~/.cache/dwm-wallpaper`, so that the graphics card can play it.
 - Every monitor gets the picture.
 
@@ -54,11 +59,12 @@ program shows the first picture. `dwm-wallpaper preview login|lock` needs that l
 
 ## xwinwrap
 
-`xwinwrap/` is [xwinwrap 0.9](https://github.com/mmhobi7/xwinwrap) with one more option: `-pause-hidden SOCKET` tells
-mpv to pause while windows cover the wallpaper completely. The first commit has the original file, so `git diff` shows
-the change.
+`xwinwrap/` is [xwinwrap 0.9](https://github.com/mmhobi7/xwinwrap) with two more options: `-pause-hidden SOCKET` tells
+mpv to pause while windows cover the wallpaper completely, and `-pause-windows` also while a window from the window
+manager's `_NET_CLIENT_LIST` is shown on it. The first commit has the original file, so `git diff` shows the change.
 
-With a compositor such as picom the wallpaper never counts as covered, and the video keeps playing.
+With a compositor such as picom the wallpaper never counts as covered, and the video keeps playing. `--powersave` looks
+at the window list instead, which a compositor does not change.
 
 ## Licence
 

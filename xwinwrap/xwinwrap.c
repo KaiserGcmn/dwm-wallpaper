@@ -50,6 +50,7 @@
  * Changed for dwm-wallpaper, 2026-12-17, from
  * https://github.com/mmhobi7/xwinwrap (0.9):
  * -pause-hidden SOCKET pauses mpv while windows cover the wallpaper completely.
+ * 2026-12-18: -pause-windows pauses it as well while any program window is shown.
  */
 
 #include <X11/Xlib.h>
@@ -229,14 +230,110 @@ static bool setPaused(bool pause) {
   return accepted;
 }
 
+/* -pause-windows: pause also while a program window is shown on a part of the
+ * wallpaper, not only while windows cover it completely. */
+static bool pauseWindows = false;
+static Atom clientListAtom, typeAtom, stateAtom, hiddenAtom, ignoredTypes[3];
+
+static void internAtoms(void) {
+  clientListAtom = ATOM(_NET_CLIENT_LIST);
+  typeAtom = ATOM(_NET_WM_WINDOW_TYPE);
+  stateAtom = ATOM(_NET_WM_STATE);
+  hiddenAtom = ATOM(_NET_WM_STATE_HIDDEN);
+  ignoredTypes[0] = ATOM(_NET_WM_WINDOW_TYPE_DESKTOP);
+  ignoredTypes[1] = ATOM(_NET_WM_WINDOW_TYPE_DOCK);
+  ignoredTypes[2] = ATOM(_NET_WM_WINDOW_TYPE_NOTIFICATION);
+}
+
+/* A window can be gone by the time it is looked at: that is no reason to end. */
+static int ignoreError(Display *d, XErrorEvent *error) {
+  (void)d;
+  if (debug)
+    fprintf(stderr, NAME ": X error %d ignored\n", error->error_code);
+  return 0;
+}
+
+/* A property that lists windows or atoms, or NULL. Free it with XFree. */
+static unsigned long *listProperty(Window w, Atom name, Atom type,
+                                   unsigned long *count) {
+  Atom actual = None;
+  int format = 0;
+  unsigned long rest;
+  unsigned char *data = NULL;
+
+  if (XGetWindowProperty(display, w, name, 0, 4096, False, type, &actual,
+                         &format, count, &rest, &data) != Success ||
+      actual != type || format != 32) {
+    if (data)
+      XFree(data);
+    *count = 0;
+    return NULL;
+  }
+  return (unsigned long *)data;
+}
+
+static bool hasAtom(Window w, Atom name, const Atom *wanted, int n) {
+  unsigned long count, i;
+  unsigned long *atoms = listProperty(w, name, XA_ATOM, &count);
+  bool found = false;
+
+  for (i = 0; i < count && !found; i++)
+    for (int k = 0; k < n; k++)
+      found = found || atoms[i] == wanted[k];
+  if (atoms)
+    XFree(atoms);
+  return found;
+}
+
+/* True while a program window is shown over a part of the wallpaper. The
+ * programs are the window manager's _NET_CLIENT_LIST, without panels, desktop
+ * windows, notifications and minimized windows. A window manager without that
+ * list: every shown window it handles (override-redirect ones are not). */
+static bool windowsShown(Window own) {
+  Window root = DefaultRootWindow(display), back, parent, child, *list;
+  XWindowAttributes area, a;
+  unsigned long count = 0;
+  unsigned int children = 0;
+  int ax, ay, x, y;
+  bool shown = false;
+
+  list = (Window *)listProperty(root, clientListAtom, XA_WINDOW, &count);
+  bool managed = list != NULL;
+
+  if (!managed && XQueryTree(display, root, &back, &parent, &list, &children))
+    count = children;
+  if (XGetWindowAttributes(display, own, &area) &&
+      XTranslateCoordinates(display, own, root, 0, 0, &ax, &ay, &child)) {
+    for (unsigned long i = 0; i < count && !shown; i++) {
+      Window w = list[i];
+
+      if (w == own || !XGetWindowAttributes(display, w, &a) ||
+          a.map_state != IsViewable)
+        continue;
+      if (managed ? hasAtom(w, typeAtom, ignoredTypes, 3) ||
+                        hasAtom(w, stateAtom, &hiddenAtom, 1)
+                  : a.override_redirect)
+        continue;
+      if (XTranslateCoordinates(display, w, root, 0, 0, &x, &y, &child))
+        shown = x < ax + area.width && ax < x + a.width &&
+                y < ay + area.height && ay < y + a.height;
+    }
+  }
+  if (list)
+    XFree(list);
+  return shown;
+}
+
 /* Wait for the command to end. Meanwhile pause mpv when other windows cover the
- * wallpaper completely, and let it play again as soon as a part is visible.
- * Sleeps between events; signals is a signalfd for SIGCHLD, SIGTERM, SIGINT. */
-static int waitAndPause(int signals) {
+ * wallpaper completely (with -pause-windows: when a program window is shown on
+ * it), and let it play again as soon as that ends. Sleeps between events;
+ * signals is a signalfd for SIGCHLD, SIGTERM, SIGINT. */
+static int waitAndPause(int signals, Window own) {
   struct pollfd fds[2] = {{.fd = ConnectionNumber(display), .events = POLLIN},
                           {.fd = signals, .events = POLLIN}};
   struct signalfd_siginfo info;
-  bool hidden = false, paused = false;
+  bool covered = false, windows = false, paused = false;
+  bool dirty = pauseWindows; /* the windows have to be looked at again */
   int status = 0, delay = 200;
 
   for (;;) {
@@ -244,18 +341,43 @@ static int waitAndPause(int signals) {
       XEvent event;
 
       XNextEvent(display, &event);
-      if (event.type == VisibilityNotify) {
+      switch (event.type) {
+      case VisibilityNotify:
         if (debug)
           fprintf(stderr, NAME ": visibility state=%d\n",
                   event.xvisibility.state);
-        hidden = event.xvisibility.state == VisibilityFullyObscured;
+        covered = event.xvisibility.state == VisibilityFullyObscured;
         delay = 200; /* a window that only passes by changes nothing */
-        if (!hidden && paused && setPaused(false))
-          paused = false;
+        break;
+      case PropertyNotify: /* the root window's, with -pause-windows */
+        dirty = dirty || event.xproperty.atom == clientListAtom;
+        break;
+      case MapNotify:
+      case UnmapNotify:
+      case ConfigureNotify:
+      case DestroyNotify:
+      case ReparentNotify:
+        dirty = true;
+        break;
       }
     }
-    int ready = poll(fds, 2, hidden == paused ? -1 : delay);
+    bool hidden = covered || windows;
 
+    if (!dirty && !hidden && paused && setPaused(false))
+      paused = false;
+    /* While windows move, look at them once they have stopped for 50 ms. */
+    int ready = poll(fds, 2, dirty ? 50 : hidden == paused ? -1 : delay);
+
+    if (ready == 0 && dirty) {
+      dirty = false;
+      if (windowsShown(own) != windows) {
+        windows = !windows;
+        delay = 200;
+        if (debug)
+          fprintf(stderr, NAME ": program windows shown=%d\n", windows);
+      }
+      continue;
+    }
     if (ready == 0) {
       if (setPaused(hidden))
         paused = hidden;
@@ -277,7 +399,7 @@ static void usage(void) {
   fprintf(stderr, "\nUsage: %s [-g {w}x{h}+{x}+{y}] [-ni] [-argb] [-fdt]\n \
                [-fs] [-un] [-s] [-st] [-sp] [-a] [-b] [-nf] [-o OPACITY]\n \
                [-sh SHAPE] [-ov] [-ovr] [-d] [-debug] [-pause-hidden SOCKET]\n \
-               -- COMMAND ARG1...\n",
+               [-pause-windows] -- COMMAND ARG1...\n",
           NAME);
   fprintf(stderr, "Options:\n \
             -g      - Specify Geometry (w=width, h=height, x=x-coord,\n \
@@ -304,7 +426,9 @@ static void usage(void) {
             -d      - Daemonize\n \
             -debug  - Enable debug messages\n \
             -pause-hidden - Pause mpv while windows cover the wallpaper\n \
-                      completely. SOCKET is its --input-ipc-server\n");
+                      completely. SOCKET is its --input-ipc-server\n \
+            -pause-windows - With -pause-hidden: pause as well while any\n \
+                      program window is shown on the wallpaper\n");
 }
 
 static Window find_subwindow(Window win, int w, int h) {
@@ -498,12 +622,18 @@ int main(int argc, char **argv) {
         return 1;
       }
       pauseSocket = argv[i];
+    } else if (strcmp(argv[i], "-pause-windows") == 0) {
+      pauseWindows = true;
     } else if (strcmp(argv[i], "--") == 0) {
       break;
     } else {
       usage();
       return 1;
     }
+  }
+  if (pauseWindows && !pauseSocket) {
+    fprintf(stderr, NAME ": -pause-windows goes with -pause-hidden SOCKET\n");
+    return 1;
   }
 
   if (daemonize) {
@@ -862,6 +992,12 @@ int main(int argc, char **argv) {
     XSetWindowAttributes plain = {.backing_store = NotUseful};
     XChangeWindowAttributes(display, window.window, CWBackingStore, &plain);
     XSelectInput(display, window.window, VisibilityChangeMask);
+    if (pauseWindows) {
+      internAtoms();
+      XSetErrorHandler(ignoreError);
+      XSelectInput(display, DefaultRootWindow(display),
+                   SubstructureNotifyMask | PropertyChangeMask);
+    }
     sigemptyset(&handled);
     sigaddset(&handled, SIGCHLD);
     sigaddset(&handled, SIGTERM);
@@ -898,7 +1034,7 @@ int main(int argc, char **argv) {
   }
 
   if (pauseSocket) {
-    status = waitAndPause(signals);
+    status = waitAndPause(signals, window.window);
   } else {
     signal(SIGTERM, sigHandler);
     signal(SIGINT, sigHandler);

@@ -48,6 +48,9 @@ _comp_cmd_dwm_wallpaper() {
                 used+="${words[i]} "
                 ((i++))
                 ;;
+            --powersave | --no-powersave)
+                used+="--powersave --no-powersave "
+                ;;
             -*) ;;
             *)
                 if [[ ! $action ]]; then
@@ -63,8 +66,9 @@ _comp_cmd_dwm_wallpaper() {
 
     local option options=
     case $action in
-        login | lock | all | preview) options='--blur --dim --fit' ;;
-        desktop | set) options='--fit' ;;
+        login | lock | preview) options='--blur --dim --fit' ;;
+        all) options='--blur --dim --fit --powersave --no-powersave' ;;
+        desktop | set) options='--fit --powersave --no-powersave' ;;
     esac
     for option in $options; do
         [[ $used == *" $option "* ]] && options=${options/$option/}
