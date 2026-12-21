@@ -36,7 +36,8 @@ Show the chosen wallpaper at every login by adding this line to `~/.xinitrc`, be
 
 ## Login and lock screen
 
-`login` and `lock` write a blurred and darkened copy of a picture to these files:
+This part is optional; the desktop needs none of it. `login` and `lock` only make the picture: a blurred and darkened
+PNG the size of the main monitor, in these files:
 
     /usr/local/share/login-screen/background.png
     /usr/local/share/lock-screen/background.png
@@ -45,17 +46,29 @@ Make the two folders yours once, so that this needs no root:
 
     sudo install -d -o "$USER" /usr/local/share/login-screen /usr/local/share/lock-screen
 
-Then point your login screen or locker to the file, for example `i3lock -i /usr/local/share/lock-screen/background.png`.
-
     dwm-wallpaper login FILE
     dwm-wallpaper lock FILE --blur 8 --dim 40      blur 0 to 50, dim 0 to 100
     dwm-wallpaper login                            use the desktop wallpaper
     dwm-wallpaper all FILE                         desktop, login and lock
     dwm-wallpaper blur 4                           change both, keep the pictures
+    dwm-wallpaper preview lock                     look at it full screen; any key or click closes it
 
-GIFs and videos move there only with the login and lock screen of
-[devuan-config](https://github.com/KaiserGcmn/devuan-config): the frames are stored inside the PNG file. Every other
-program shows the first picture. `dwm-wallpaper preview login|lock` needs that login screen too.
+Then point your login screen or locker to the file once. It reads the file every time it starts, so later changes
+need nothing more. The files stay readable for everyone, also for a login screen that runs as its own user.
+
+| Program | Setting |
+| --- | --- |
+| i3lock, i3lock-color | `i3lock -i /usr/local/share/lock-screen/background.png` |
+| LightDM GTK greeter | `background=/usr/local/share/login-screen/background.png` under `[greeter]` in `/etc/lightdm/lightdm-gtk-greeter.conf` |
+| LightDM slick-greeter | `background=/usr/local/share/login-screen/background.png` under `[Greeter]` in `/etc/lightdm/slick-greeter.conf` |
+| SDDM, Breeze theme | `background=/usr/local/share/login-screen/background.png` under `[General]` in `/usr/share/sddm/themes/breeze/theme.conf.user` |
+
+A locker without a picture option, such as slock, cannot show it.
+
+A GIF or video moves only on the login and lock screen of
+[devuan-config](https://github.com/KaiserGcmn/devuan-config): the frames are stored inside the PNG file, where other
+programs skip them and show the first picture. `preview` shows that login screen when it is installed, and otherwise
+the picture alone, as other programs show it.
 
 ## xwinwrap
 

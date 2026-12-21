@@ -3,18 +3,20 @@
 
 A still picture (or plain black, the default) is handed to the X server, so no
 program stays running for it. A GIF or video is played by mpv in xwinwrap.
-The login and the lock screen play GIFs and videos too: their frames are stored
-inside the background picture, the first 30 seconds at most.
+The login and the lock screen of devuan-config play GIFs and videos too: their
+frames are stored inside the background picture, the first 30 seconds at most.
+Any other locker or login screen reads the same file as a still picture.
 
   desktop FILE          set the desktop wallpaper (same as "set")
-  login [FILE]          set the login screen (greetd) background
+  login [FILE]          set the login screen background
   lock [FILE]           set the lock screen background
   all FILE              set all three to one picture
   blur N                change the blur of login and lock, keeping their pictures
   dim N                 change how dark login and lock are, keeping their pictures
   preview login|lock [FILE]
-                        show that screen full screen without changing anything;
-                        any key or click closes it
+                        show that screen full screen without changing anything
+                        (without devuan-config's login screen: the background
+                        alone); any key or click closes it
   undo                  take back the last change; a second undo brings it back
   status                show what is set
 
@@ -742,14 +744,42 @@ def undo(config, runtime, endpoint):
               + describe_background(target, "none of its own"))
 
 
+# The plain preview closes on any key or click; moving the mouse or the wheel does not.
+PREVIEW_KEYS = "".join(f"{key} ignore\n" for key in (
+    "MOUSE_MOVE", "MOUSE_ENTER", "MOUSE_LEAVE",
+    "WHEEL_UP", "WHEEL_DOWN", "WHEEL_LEFT", "WHEEL_RIGHT")) + "UNMAPPED quit\n"
+
+
+def show_picture(name, path, look, runtime):
+    """The background alone, full screen in mpv: what another locker or login
+    screen shows (a GIF or video as its first picture)."""
+    with tempfile.TemporaryDirectory(prefix="dwm-wallpaper-", dir=runtime) as folder:
+        picture = Path(folder) / "background.png"
+        save_background(render_background(path, look), picture)
+        keys = Path(folder) / "input.conf"
+        keys.write_text(PREVIEW_KEYS)
+        try:
+            code = subprocess.run([
+                "/usr/bin/mpv", "--no-config", "--load-scripts=no", "--fs", "--osc=no",
+                "--osd-level=0", "--image-display-duration=inf", "--msg-level=all=warn",
+                "--no-input-default-bindings", f"--input-conf={keys}",
+                f"--title=dwm-wallpaper preview: {name}", str(picture)]).returncode
+        except KeyboardInterrupt:
+            return
+        if code not in (0, 4):  # 4: stopped by a signal (Ctrl+C)
+            raise RuntimeError(f"mpv could not show the preview (exit {code})")
+
+
 def show_preview(name, path, look, runtime):
-    """Show the login or lock screen with this background, full screen. It is
-    the login screen's own code (the lock has the same layout) with greetd and
-    the power buttons taken out; any key or click closes it."""
+    """Show the login or lock screen with this background, full screen. With
+    devuan-config's login screen it is that screen's own code (the lock has the
+    same layout) with greetd and the power buttons taken out; without it, the
+    background alone. Any key or click closes it."""
     if not os.environ.get("DISPLAY"):
         raise RuntimeError("preview needs a running desktop")
     if not LOGIN_UI.is_file():
-        raise RuntimeError(f"preview needs {LOGIN_UI}")
+        show_picture(name, path, look, runtime)
+        return
     # As the real login screen: its own look, not the desktop's GTK theme.
     os.environ.update(GTK_THEME="Adwaita:dark", NO_AT_BRIDGE="1")
     import importlib.machinery
