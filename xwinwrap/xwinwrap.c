@@ -733,7 +733,9 @@ int main(int argc, char **argv) {
       attrs.colormap = window.colourmap;
       flags |= CWBorderPixel | CWColormap;
     } else {
-      flags |= CWBackPixel;
+      /* ParentRelative: the picture of the root window stays visible until the
+       * program inside draws, instead of black. */
+      flags |= CWBackPixmap;
     }
 
     window.window = XCreateWindow(display, window.root, window.x, window.y,

@@ -34,6 +34,9 @@ Show the chosen wallpaper at every login by adding this line to `~/.xinitrc`, be
 
     dwm-wallpaper start &
 
+The first picture of the wallpaper is kept in `~/.cache/dwm-wallpaper`, ready for the X server. It is on the screen after
+about 0.1 s, and a GIF or video goes on from it as soon as mpv is up.
+
 ## Login and lock screen
 
 This part is optional; the desktop needs none of it. `login` and `lock` only make the picture: a blurred and darkened

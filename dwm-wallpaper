@@ -163,17 +163,20 @@ class RootWindow:
         return value
 
     def show(self, image):
-        """Show an RGB image of the size of the root window; None shows black."""
+        """Show an RGB image of the size of the root window, or its pixels (4 bytes
+        each: blue, green, red, unused); None shows black."""
         x, display, root, old = self.x, self.display, self.root, self.picture()
         if image is None:
             x.XSetWindowBackground(display, root, 0)
             for atom in self.atoms:
                 x.XDeleteProperty(display, root, atom)
         else:
-            depth, (width, height) = x.XDefaultDepth(display, self.screen), image.size
+            depth, (width, height) = x.XDefaultDepth(display, self.screen), self.size
             if depth not in self.TRUE_COLOUR_DEPTHS:
                 raise RuntimeError(f"cannot show a picture on a {depth}-bit screen")
-            pixels = image.tobytes("raw", "BGRX")
+            pixels = image if isinstance(image, bytes) else image.tobytes("raw", "BGRX")
+            if len(pixels) != width * height * 4:
+                raise RuntimeError("the picture does not have the size of the screen")
             pixmap = x.XCreatePixmap(display, root, width, height, depth)
             frame = x.XCreateImage(display, x.XDefaultVisual(display, self.screen), depth, 2, 0,
                                    pixels, width, height, 32, width * 4)          # 2: ZPixmap
@@ -280,9 +283,100 @@ def playback_file(path):
 
 
 def prune_cache(current):
+    if current is None:
+        (cache_directory() / START_PICTURE).unlink(missing_ok=True)
     for path in cache_directory().glob("gif-*.mp4"):
         if path != current and CACHE_NAME.fullmatch(path.name):
             path.unlink()
+
+
+# The first picture of the wallpaper, ready for the X server: at login it is on the screen
+# in a few milliseconds, and the player, which needs about a second, goes on from it. The
+# line before the pixels says which file it belongs to and how that is fitted (panscan), so
+# the file does not have to be examined at every login.
+START_PICTURE = "start-picture"
+
+
+def start_key(path, fit):
+    about = path.stat()
+    return [str(path), about.st_mtime_ns, about.st_size, fit]
+
+
+def start_picture(path, fit, pixels=False):
+    """What is stored for this wallpaper ({"key", "panscan", "size"}, with "pixels" if they
+    are wanted), or None."""
+    try:
+        with (cache_directory() / START_PICTURE).open("rb") as source:
+            about = json.loads(source.readline())
+            if about["key"] != start_key(path, fit):
+                return None
+            if pixels:
+                about["pixels"] = source.read()
+            return about
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def show_start_picture(path, fit, endpoint):
+    """Bring the stored picture to the screen, unless something is shown already."""
+    with socket.socket(socket.AF_UNIX) as connection:
+        try:
+            connection.connect(str(endpoint))
+            return              # a player runs
+        except (FileNotFoundError, ConnectionRefusedError):
+            pass
+    about = start_picture(path, fit, pixels=True)
+    if about is not None:
+        with RootWindow() as root:
+            if list(root.size) == about["size"] and root.picture() is None:
+                root.show(about["pixels"])
+
+
+def store_start_picture(path, fit, panscan, playback, picture=None):
+    """Store the first picture for the next login: the one given, or the first frame of a GIF
+    or video as the player shows it."""
+    with RootWindow() as root:
+        size = root.size
+    about = start_picture(path, fit)
+    if about is not None and about["size"] == list(size):
+        return
+    pixels = picture.tobytes("raw", "BGRX") if picture else opening_frame(playback, panscan, size)
+    cache = cache_directory()
+    cache.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".start-", dir=cache)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(json.dumps({"key": start_key(path, fit), "panscan": panscan,
+                                     "size": size}).encode() + b"\n")
+            output.write(pixels)
+        os.replace(temporary, cache / START_PICTURE)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def opening_frame(path, panscan, size):
+    """The pixels of the first frame on the whole screen, with the colours mpv gives it."""
+    width, height = size
+    probe = subprocess.run([
+        "/usr/bin/ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,color_space", "-of", "json", str(path),
+    ], capture_output=True, text=True, timeout=10, check=True)
+    stream = json.loads(probe.stdout)["streams"][0]
+    matrix = "auto"
+    if stream.get("color_space", "unknown") == "unknown":    # mpv decides by the size then
+        matrix = "bt709" if stream["width"] >= 1280 or stream["height"] > 576 else "bt601"
+    place = (f"increase,crop={width}:{height}" if panscan == "1"
+             else f"decrease,pad={width}:{height}:-1:-1:black")
+    pixels = subprocess.run([
+        "/usr/bin/ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-i", str(path), "-frames:v", "1", "-vf",
+        f"scale={width}:{height}:in_color_matrix={matrix}:flags=bilinear+accurate_rnd"
+        f"+full_chroma_int:force_original_aspect_ratio={place}",
+        "-pix_fmt", "bgr0", "-f", "rawvideo", "-",
+    ], capture_output=True, timeout=30, check=True).stdout
+    if len(pixels) != width * height * 4:
+        raise RuntimeError(f"Cannot read the first frame of {path}")
+    return pixels
 
 
 def black_edges(pixels, width, height, strip=EDGE_STRIP, limit=EDGE_LIMIT):
@@ -1026,11 +1120,14 @@ def show_black(config, endpoint, powersave=None):
 
 def show_desktop(config, runtime, endpoint, path, fit, save, powersave):
     stopped_mark(runtime).unlink(missing_ok=True)
-    playback = playback_file(path)
-    panscan = {"fill": "1", "contain": "0"}.get(fit) or fit_mode(playback)
+    playback, picture = playback_file(path), None
+    known = start_picture(path, fit)
+    panscan = ({"fill": "1", "contain": "0"}.get(fit) or (known and known["panscan"])
+               or fit_mode(playback))
     if is_still(path):
         with RootWindow() as root:
-            root.show(desktop_picture(path, panscan, root.size))
+            picture = desktop_picture(path, panscan, root.size)
+            root.show(picture)
         stop_playing(endpoint)      # after painting, so nothing flashes
     else:
         play(runtime, endpoint, playback, panscan, save, powersave)
@@ -1038,6 +1135,12 @@ def show_desktop(config, runtime, endpoint, path, fit, save, powersave):
         save_config(config, path, fit, powersave)
         print(f"Wallpaper saved: {path}" + (f" ({fit})" if fit else ""))
         prune_cache(playback)
+    if configured_file(config) == path:
+        try:
+            store_start_picture(path, fit, panscan, playback, picture)
+        except (OSError, ValueError, LookupError, RuntimeError, subprocess.SubprocessError) as error:
+            # The wallpaper itself is there; the next login only starts without this picture.
+            print(f"dwm-wallpaper: no picture for the next login: {error}", file=sys.stderr)
 
 
 def play(runtime, endpoint, playback, panscan, change, powersave):
@@ -1087,6 +1190,7 @@ ACTIONS = {
     "preview": (2, LOOK), "undo": (0, ()), "status": (0, ()), "black": (0, ()),
     "stop": (0, ()),
     "resume": (0, ()),  # for dwm-services: at login, and when the player ended
+    "first": (0, ()),   # for dwm-session: only the stored picture, before dwm is there
 }
 
 
@@ -1164,8 +1268,12 @@ def main():
                 stop_playing(endpoint)
             elif action == "resume" and stopped(runtime):
                 pass
-            elif action in ("start", "resume"):
+            elif action in ("first", "start", "resume"):
                 path = file or configured_file(config)
+                if path is not None and file is None:
+                    show_start_picture(path, configured_fit(config), endpoint)
+                if action == "first":
+                    return 0
                 if action == "resume" and path is not None and is_still(path):
                     with RootWindow() as root:
                         if root.picture() is not None:
