@@ -51,6 +51,8 @@
  * https://github.com/mmhobi7/xwinwrap (0.9):
  * -pause-hidden SOCKET pauses mpv while windows cover the wallpaper completely.
  * 2026-12-18: -pause-windows pauses it as well while any program window is shown.
+ * 2026-12-29: with -pause-hidden mpv's window has its full size from the start; a
+ * part of the first picture flashed up in the corner.
  */
 
 #include <X11/Xlib.h>
@@ -352,12 +354,19 @@ static int waitAndPause(int signals, Window own) {
       case PropertyNotify: /* the root window's, with -pause-windows */
         dirty = dirty || event.xproperty.atom == clientListAtom;
         break;
+      case CreateNotify:
+        /* mpv makes its window with 320x200 and enlarges it just before it draws:
+         * too late for the first picture, which then has the small size. */
+        if (event.xcreatewindow.parent == own)
+          XResizeWindow(display, event.xcreatewindow.window, window.width,
+                        window.height);
+        break;
       case MapNotify:
       case UnmapNotify:
       case ConfigureNotify:
       case DestroyNotify:
       case ReparentNotify:
-        dirty = true;
+        dirty = pauseWindows;
         break;
       }
     }
@@ -993,7 +1002,8 @@ int main(int argc, char **argv) {
      * reports that it is covered. */
     XSetWindowAttributes plain = {.backing_store = NotUseful};
     XChangeWindowAttributes(display, window.window, CWBackingStore, &plain);
-    XSelectInput(display, window.window, VisibilityChangeMask);
+    XSelectInput(display, window.window,
+                 VisibilityChangeMask | SubstructureNotifyMask);
     if (pauseWindows) {
       internAtoms();
       XSetErrorHandler(ignoreError);
