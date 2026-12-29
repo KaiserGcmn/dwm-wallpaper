@@ -54,6 +54,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -282,12 +283,133 @@ def playback_file(path):
         Path(temporary).unlink(missing_ok=True)
 
 
-def prune_cache(current):
+# A video larger than the screen is scaled down to it once, in the background: decoding and
+# drawing 4K for a 1920x1200 screen takes more power and shows nothing more.
+FITTED_NAME = re.compile(r"fit-[0-9a-f]{32}-\d+x\d+-(fill|contain)\.mp4")
+FITTED_SECONDS = 180            # longer ones are played as they are
+FITTED_GAIN = 1.3               # so many times the pixels it would have, or it is not worth it
+
+
+def fitted_prefix(path):
+    about = path.stat()
+    key = f"{path}\n{about.st_mtime_ns}\n{about.st_size}"
+    return "fit-" + hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
+def fitted_file(path, panscan):
+    """Where the copy of this video for this screen is. An empty file: it needs none."""
+    with RootWindow() as root:
+        width, height = root.size
+    how = "contain" if panscan == "0" else "fill"
+    return cache_directory() / f"{fitted_prefix(path)}-{width}x{height}-{how}.mp4"
+
+
+def fitted_filter(path, size, fill):
+    """The ffmpeg options that scale this video to the screen, or None if it stays as it is."""
+    probe = subprocess.run([
+        "/usr/bin/ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+        "stream=width,height,pix_fmt,color_space,color_transfer,sample_aspect_ratio:"
+        "stream_side_data=rotation:format=duration", "-of", "json", str(path),
+    ], capture_output=True, text=True, timeout=30, check=True)
+    about = json.loads(probe.stdout)
+    stream = about["streams"][0]
+    turned = any(data.get("rotation") for data in stream.get("side_data_list", ()))
+    if (stream.get("pix_fmt") not in ("yuv420p", "yuvj420p") or turned
+            or stream.get("color_transfer") in ("smpte2084", "arib-std-b67")    # HDR
+            or stream.get("sample_aspect_ratio", "1:1") not in ("1:1", "0:1", "N/A")
+            or not 0 < float(about["format"].get("duration", 0)) <= FITTED_SECONDS):
+        return None
+    width, height = stream["width"], stream["height"]
+    scale = (max if fill else min)(size[0] / width, size[1] / height)
+    if scale * scale * FITTED_GAIN > 1:
+        return None
+    matrix, options = "", []
+    if stream.get("color_space", "unknown") == "unknown":
+        # mpv decides by the size then, and the copy is smaller: write it down, change nothing.
+        name = "bt709" if width >= 1280 or height > 576 else "smpte170m"
+        matrix, options = f":in_color_matrix={name}:out_color_matrix={name}", ["-colorspace", name]
+    return ["-vf", f"scale={size[0]}:{size[1]}:flags=lanczos:force_divisible_by=2:"
+            f"force_original_aspect_ratio={'increase' if fill else 'decrease'}{matrix},setsar=1",
+            *options]
+
+
+def scale_video(path, target, known):
+    """Make the copy, or the empty file if this video needs none."""
+    scale = fitted_filter(path, known["size"], known["panscan"] != "0")
+    if scale is None:
+        target.touch()
+        return
+    descriptor, temporary = tempfile.mkstemp(prefix=".encoding-", suffix=".mp4", dir=target.parent)
+    os.close(descriptor)
+    try:
+        subprocess.run([
+            "/usr/bin/ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(path), "-map", "0:v:0", "-an", *scale, "-c:v", "libx264",
+            "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p", "-fps_mode", "vfr",
+            "-movflags", "+faststart", temporary,
+        ], check=True, timeout=1800)
+        os.replace(temporary, target)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def make_fitted(config, runtime, endpoint):
+    """Scale the video of the desktop to the screen and go on with the copy (its own process)."""
+    with (runtime / "dwm-wallpaper-fit.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return              # one is being made
+        path, fit = configured_file(config), configured_fit(config)
+        known = path and start_picture(path, fit)
+        if not known:
+            return
+        target = fitted_file(path, known["panscan"])
+        if not target.exists():
+            try:
+                scale_video(path, target, known)
+            except (OSError, LookupError, ValueError, subprocess.SubprocessError) as error:
+                print(f"dwm-wallpaper: the video is played as it is: {error}", file=sys.stderr)
+                target.touch()          # not again at every login
+        if configured_file(config) != path:     # another wallpaper was chosen meanwhile
+            target.unlink(missing_ok=True)
+            return
+        if not target.stat().st_size:
+            return
+        # The change is not seen: while the player is paused, or when the clip starts again.
+        try:
+            if not request(endpoint, ["get_property", "pause"]):
+                time.sleep(min(request(endpoint, ["get_property", "time-remaining"]) or 0,
+                               FITTED_SECONDS))
+        except (OSError, RuntimeError):
+            return              # nothing plays: the next start takes the copy
+        with (runtime / "dwm-wallpaper-control.lock").open("a") as control:
+            fcntl.flock(control, fcntl.LOCK_EX)
+            if (configured_file(config) == path and not stopped(runtime)
+                    and request(endpoint, ["get_property", "path"]) == str(path)
+                    and fitted_file(path, known["panscan"]) == target):
+                request(endpoint, ["loadfile", str(target), "replace"])
+                wait_for_file(endpoint, target)
+
+
+def start_fitting():
+    """In the background and behind everything else, so that the wallpaper is there at once."""
+    subprocess.Popen(["/usr/bin/nice", "-n", "19", sys.executable, os.path.abspath(__file__), "fit"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=lasting_output(),
+                     start_new_session=True)
+
+
+def prune_cache(current, path=None):
+    """Remove the copies of other files: current is the playback file, path the chosen one."""
     if current is None:
         (cache_directory() / START_PICTURE).unlink(missing_ok=True)
-    for path in cache_directory().glob("gif-*.mp4"):
-        if path != current and CACHE_NAME.fullmatch(path.name):
-            path.unlink()
+    for copy in cache_directory().glob("gif-*.mp4"):
+        if copy != current and CACHE_NAME.fullmatch(copy.name):
+            copy.unlink()
+    keep = None if path is None else fitted_prefix(path)
+    for copy in cache_directory().glob("fit-*.mp4"):
+        if FITTED_NAME.fullmatch(copy.name) and (keep is None or not copy.name.startswith(keep)):
+            copy.unlink()
 
 
 # The first picture of the wallpaper, ready for the X server: at login it is on the screen
@@ -677,7 +799,8 @@ def background_text(target):
     try:
         from PIL import Image
         with Image.open(target) as image:
-            return dict(image.text)
+            # image.text would decode the whole picture first, 60 ms for each
+            return {key: str(value) for key, value in image.info.items() if isinstance(value, str)}
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
@@ -956,10 +1079,46 @@ def is_still(path):
         return True         # a format Pillow cannot read; first_frame uses ffmpeg
 
 
-# mpv frame timing. Clips are synced to the display and blended with oversample:
-# a 50 fps clip on the 60 Hz panel otherwise holds every fifth frame for two
-# refreshes (judder). The panel's refresh rate is never changed.
-MOTION = {"video-sync": "display-resample", "interpolation": True, "tscale": "oversample"}
+# mpv frame timing. Every picture is drawn once, when it is due. A 50 fps clip on a 60 Hz
+# screen would hold every fifth picture for two refreshes (judder): such a clip is synced to
+# the screen and blended with oversample. That draws at every refresh and took 2 W more on a
+# laptop, so it is only done where it shows. The screen's refresh rate is never changed.
+PLAIN = {"video-sync": "audio", "interpolation": False}
+SMOOTH = {"video-sync": "display-resample", "interpolation": True}
+
+
+def uneven(clip, screen):
+    """Whether some pictures of a clip (fps) stay visibly longer than others on a screen (Hz)."""
+    if not clip or not screen:
+        return False
+    refreshes = screen / clip
+    # From four refreshes on, one more or less for a picture is not seen.
+    return refreshes < 4 and abs(refreshes - round(refreshes)) > 0.01 * refreshes
+
+
+def match_motion(endpoint):
+    deadline = time.monotonic() + 3     # the screen's rate is known with the first picture
+    while (not request(endpoint, ["get_property", "vo-configured"])
+           and time.monotonic() < deadline):
+        time.sleep(0.02)
+    try:
+        clip, screen = (request(endpoint, ["get_property", name])
+                        for name in ("container-fps", "display-fps"))
+    except RuntimeError:
+        return                  # one of them is not known
+    for name, value in (SMOOTH if uneven(clip, screen) else PLAIN).items():
+        request(endpoint, ["set_property", name, value])
+
+
+def is_ready(endpoint, path=None):
+    """Whether the player shows this file (or any)."""
+    try:
+        return bool((path is None or request(endpoint, ["get_property", "path"]) == str(path))
+                    and request(endpoint, ["get_property", "video-params"])
+                    and request(endpoint, ["get_property", "vo-configured"])
+                    and not request(endpoint, ["get_property", "idle-active"]))
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def wait_for_file(endpoint, path=None, child=None):
@@ -969,15 +1128,9 @@ def wait_for_file(endpoint, path=None, child=None):
     while time.monotonic() < deadline:
         if child is not None and child.poll() is not None:
             raise RuntimeError("Wallpaper player exited before becoming ready")
-        try:
-            if ((path is None or request(endpoint, ["get_property", "path"]) == str(path))
-                    and request(endpoint, ["get_property", "video-params"])
-                    and request(endpoint, ["get_property", "vo-configured"])
-                    and not request(endpoint, ["get_property", "idle-active"])):
-                return
-        except (OSError, ValueError, RuntimeError):
-            pass
-        time.sleep(0.1)
+        if is_ready(endpoint, path):
+            return
+        time.sleep(0.03)
     raise RuntimeError(f"Wallpaper did not become ready within {STARTUP_TIMEOUT}s")
 
 
@@ -997,14 +1150,28 @@ def stop_player(child):
         child.wait()
 
 
+def lasting_output():
+    """The error output for a program that goes on running after this one: the same, or a
+    temporary file instead of a pipe. Whoever reads the pipe would wait for its end."""
+    if stat.S_ISFIFO(os.fstat(sys.stderr.fileno()).st_mode):
+        return tempfile.TemporaryFile()
+    return None
+
+
 def start(runtime, endpoint, path, panscan="1", powersave=False):
     with (runtime / "dwm-wallpaper.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            # A held lock is not proof that mpv has finished initializing.
-            wait_for_file(endpoint)
-            return
+        deadline = time.monotonic() + STARTUP_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                # A player runs or is starting, or it was told to stop and has not ended yet.
+                if is_ready(endpoint):
+                    return
+                if time.monotonic() > deadline:
+                    raise RuntimeError("Another wallpaper player neither plays nor ends") from None
+                time.sleep(0.03)
         command = [
             "/usr/bin/nice", "-n", "10", "/usr/local/bin/xwinwrap",
             "-ovr", "-ni", "-nf", "-b", "-s", "-st", "-sp", "-fdt",
@@ -1012,9 +1179,7 @@ def start(runtime, endpoint, path, panscan="1", powersave=False):
             "/usr/bin/mpv", "-wid", "WID", "--no-config", "--load-scripts=no",
             "--profile=fast", "--vo=gpu", "--gpu-api=opengl", "--gpu-context=x11egl",
             "--hwdec=auto-safe",
-            "--video-sync=" + MOTION["video-sync"],
-            "--interpolation=" + ("yes" if MOTION["interpolation"] else "no"),
-            "--tscale=" + MOTION["tscale"],
+            "--video-sync=audio", "--interpolation=no", "--tscale=oversample",  # match_motion
             "--vd-lavc-threads=1", "--scale=bilinear", "--dscale=bilinear",
             "--dither-depth=no", "--cache=no", "--no-audio", "--no-sub",
             "--loop-file=inf", "--image-display-duration=inf", "--keep-open=yes",
@@ -1030,14 +1195,18 @@ def start(runtime, endpoint, path, panscan="1", powersave=False):
             endpoint.unlink(missing_ok=True)
             # Errors reach the existing session log. No separate log/cache
             # file or permanent watchdog is created.
+            output = lasting_output()
             child = subprocess.Popen(command, stdin=subprocess.DEVNULL,
-                                     stdout=sys.stderr, stderr=sys.stderr,
+                                     stdout=output or sys.stderr, stderr=output or sys.stderr,
                                      start_new_session=True, pass_fds=(lock.fileno(),))
             try:
                 wait_for_file(endpoint, path, child)
                 return
             except RuntimeError as error:
                 stop_player(child)
+                if output:
+                    output.seek(0)
+                    sys.stderr.write(output.read().decode(errors="replace"))
                 endpoint.unlink(missing_ok=True)
                 if attempt + 1 == STARTUP_ATTEMPTS:
                     raise
@@ -1095,7 +1264,8 @@ def stop_playing(endpoint):
     try:
         request(endpoint, ["quit"])
     except (FileNotFoundError, ConnectionRefusedError):
-        pass                # no player runs
+        return              # no player runs
+    endpoint.unlink(missing_ok=True)    # a start right after this must not take it for running
 
 
 def watch_player(runtime):
@@ -1120,7 +1290,7 @@ def show_black(config, endpoint, powersave=None):
 
 def show_desktop(config, runtime, endpoint, path, fit, save, powersave):
     stopped_mark(runtime).unlink(missing_ok=True)
-    playback, picture = playback_file(path), None
+    playback, picture, fitting = playback_file(path), None, False
     known = start_picture(path, fit)
     panscan = ({"fill": "1", "contain": "0"}.get(fit) or (known and known["panscan"])
                or fit_mode(playback))
@@ -1130,28 +1300,39 @@ def show_desktop(config, runtime, endpoint, path, fit, save, powersave):
             root.show(picture)
         stop_playing(endpoint)      # after painting, so nothing flashes
     else:
+        if path.suffix.lower() != ".gif" and shutil.which("ffmpeg"):
+            fitted = fitted_file(path, panscan)
+            fitting = not fitted.exists()
+            if not fitting and fitted.stat().st_size:
+                playback = fitted
         play(runtime, endpoint, playback, panscan, save, powersave)
     if save:
         save_config(config, path, fit, powersave)
         print(f"Wallpaper saved: {path}" + (f" ({fit})" if fit else ""))
-        prune_cache(playback)
+        prune_cache(playback, path)
     if configured_file(config) == path:
         try:
             store_start_picture(path, fit, panscan, playback, picture)
         except (OSError, ValueError, LookupError, RuntimeError, subprocess.SubprocessError) as error:
             # The wallpaper itself is there; the next login only starts without this picture.
             print(f"dwm-wallpaper: no picture for the next login: {error}", file=sys.stderr)
+        if fitting:
+            start_fitting()
 
 
 def play(runtime, endpoint, playback, panscan, change, powersave):
     match_powersave(runtime, endpoint, powersave)
     start(runtime, endpoint, playback, panscan, powersave)
+    playing = request(endpoint, ["get_property", "path"])
+    # A copy made for another screen size goes too, when the size has changed.
+    if playing != str(playback) and (change or FITTED_NAME.fullmatch(Path(playing).name)):
+        request(endpoint, ["loadfile", str(playback), "replace"])
+        change = True
     if change:
-        if request(endpoint, ["get_property", "path"]) != str(playback):
-            request(endpoint, ["loadfile", str(playback), "replace"])
         wait_for_file(endpoint, playback)
-    # An already running player keeps its old fit otherwise.
+    # An already running player keeps its old fit and timing otherwise.
     request(endpoint, ["set_property", "panscan", float(panscan)])
+    match_motion(endpoint)
     paint_black()                   # frees the still picture behind the player
     watch_player(runtime)
 
@@ -1162,6 +1343,8 @@ def show_status(config, endpoint):
     working = True
     try:
         actual = request(endpoint, ["get_property", "path"])
+        if selected and Path(actual).name.startswith(fitted_prefix(selected)):
+            actual = f"{selected} (a copy that fits the screen)"
     except (FileNotFoundError, ConnectionRefusedError):
         if selected is None:
             actual = "nothing (plain black)"
@@ -1191,6 +1374,7 @@ ACTIONS = {
     "stop": (0, ()),
     "resume": (0, ()),  # for dwm-services: at login, and when the player ended
     "first": (0, ()),   # for dwm-session: only the stored picture, before dwm is there
+    "fit": (0, ()),     # start_fitting
 }
 
 
@@ -1248,6 +1432,9 @@ def main():
     endpoint = runtime / "dwm-wallpaper.sock"
     try:
         check_readable(file)
+        if action == "fit":
+            make_fitted(config, runtime, endpoint)
+            return 0
         if action == "preview":
             path, look = plan_background(screen, file, options, config, keep=True)
             print(f"Preview of {screen}: {path or 'black'}{describe_look(look)}")

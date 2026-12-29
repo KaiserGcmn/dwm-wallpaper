@@ -18,6 +18,10 @@ Made for dwm, which draws no desktop of its own. Written in Python; nothing has 
   one monitor, a window on any of them pauses it. The setting stays for the next wallpapers until
   `dwm-wallpaper desktop --no-powersave`.
 - A GIF is converted to a video once, in `~/.cache/dwm-wallpaper`, so that the graphics card can play it.
+- A video larger than the screen (up to 3 minutes, not HDR) is scaled down to it once, in the background and in the same
+  folder. It plays meanwhile, and goes on with the copy. Each picture is drawn once; only clips whose rate does not fit
+  the screen, such as 24 or 50 fps on 60 Hz, are smoothed at every refresh. On a laptop with a 1920x1200 screen the two
+  took a 4K video from 3.8 W to 1.4 W.
 - Every monitor gets the picture.
 
 ## Install
