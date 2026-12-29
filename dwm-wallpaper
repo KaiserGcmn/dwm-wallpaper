@@ -1027,8 +1027,8 @@ def show_preview(name, path, look, runtime):
         def on_power(self, *_args):
             pass
 
-        def show_other(self, on):
-            super().show_other(on)
+        def make_room(self):
+            super().make_room()
             if name == "lock":  # the lock screen has no such button
                 self.other_button.hide()
 
