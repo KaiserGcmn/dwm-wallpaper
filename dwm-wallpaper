@@ -261,8 +261,7 @@ def playback_file(path):
     target = cache / f"gif-{digest}-hevc444.mp4"
     if target.is_file() and target.stat().st_size:
         return target
-    descriptor, temporary = tempfile.mkstemp(prefix=".encoding-", suffix=".mp4", dir=cache)
-    os.close(descriptor)
+    temporary = unfinished(target)
     try:
         result = subprocess.run([
             "/usr/bin/nice", "-n", "10", "/usr/bin/ffmpeg", "-nostdin", "-y",
@@ -270,7 +269,7 @@ def playback_file(path):
             "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx265",
             "-preset", "medium", "-crf", "4", "-pix_fmt", "yuv444p", "-tag:v", "hvc1",
             "-x265-params", "log-level=error:pools=4",
-            "-fps_mode", "vfr", "-movflags", "+faststart", temporary,
+            "-fps_mode", "vfr", "-movflags", "+faststart", str(temporary),
         ], capture_output=True, text=True, timeout=ENCODE_TIMEOUT)
         if result.returncode:
             raise RuntimeError(result.stderr.strip())
@@ -280,13 +279,20 @@ def playback_file(path):
         print(f"dwm-wallpaper: using original GIF: {error}", file=sys.stderr)
         return path
     finally:
-        Path(temporary).unlink(missing_ok=True)
+        temporary.unlink(missing_ok=True)
+
+
+def unfinished(target):
+    """Where a copy is made. Always the same name, so that one left behind by a shutdown is written over
+    or removed by prune_cache()."""
+    return target.with_name(".encoding-" + target.name)
 
 
 # A video larger than the screen is scaled down to it once, in the background: decoding and
 # drawing 4K for a 1920x1200 screen takes more power and shows nothing more.
 FITTED_NAME = re.compile(r"fit-[0-9a-f]{32}-\d+x\d+-(fill|contain)\.mp4")
 FITTED_SECONDS = 180            # longer ones are played as they are
+SCALING_TIMEOUT = 1800
 FITTED_GAIN = 1.3               # so many times the pixels it would have, or it is not worth it
 
 
@@ -333,24 +339,38 @@ def fitted_filter(path, size, fill):
             *options]
 
 
-def scale_video(path, target, known):
-    """Make the copy, or the empty file if this video needs none."""
+def scale_video(path, target, known, wanted):
+    """Make the copy, or the empty file if this video needs none. It is given up when it is no longer wanted()."""
     scale = fitted_filter(path, known["size"], known["panscan"] != "0")
     if scale is None:
         target.touch()
         return
-    descriptor, temporary = tempfile.mkstemp(prefix=".encoding-", suffix=".mp4", dir=target.parent)
-    os.close(descriptor)
+    temporary, deadline = unfinished(target), time.monotonic() + SCALING_TIMEOUT
+    encoder = None
     try:
-        subprocess.run([
+        encoder = subprocess.Popen([
             "/usr/bin/ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(path), "-map", "0:v:0", "-an", *scale, "-c:v", "libx264",
             "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p", "-fps_mode", "vfr",
-            "-movflags", "+faststart", temporary,
-        ], check=True, timeout=1800)
+            "-movflags", "+faststart", str(temporary),
+        ])
+        while encoder.poll() is None and wanted():
+            if time.monotonic() > deadline:
+                raise subprocess.TimeoutExpired("ffmpeg", SCALING_TIMEOUT)
+            try:
+                encoder.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        if not wanted():
+            return
+        if encoder.returncode:
+            raise subprocess.CalledProcessError(encoder.returncode, "ffmpeg")
         os.replace(temporary, target)
     finally:
-        Path(temporary).unlink(missing_ok=True)
+        if encoder is not None and encoder.poll() is None:
+            encoder.kill()
+            encoder.wait()
+        temporary.unlink(missing_ok=True)
 
 
 def make_fitted(config, runtime, endpoint):
@@ -360,20 +380,26 @@ def make_fitted(config, runtime, endpoint):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return              # one is being made
-        path, fit = configured_file(config), configured_fit(config)
-        known = path and start_picture(path, fit)
-        if not known:
-            return
-        target = fitted_file(path, known["panscan"])
-        if not target.exists():
-            try:
-                scale_video(path, target, known)
-            except (OSError, LookupError, ValueError, subprocess.SubprocessError) as error:
-                print(f"dwm-wallpaper: the video is played as it is: {error}", file=sys.stderr)
-                target.touch()          # not again at every login
-        if configured_file(config) != path:     # another wallpaper was chosen meanwhile
-            target.unlink(missing_ok=True)
-            return
+        while True:
+            path, fit = configured_file(config), configured_fit(config)
+            known = path and start_picture(path, fit)
+            if not known:
+                return
+
+            def wanted():
+                return (configured_file(config), configured_fit(config)) == (path, fit)
+            target = fitted_file(path, known["panscan"])
+            if not target.exists():
+                try:
+                    scale_video(path, target, known, wanted)
+                except (OSError, LookupError, ValueError, subprocess.SubprocessError) as error:
+                    print(f"dwm-wallpaper: the video is played as it is: {error}", file=sys.stderr)
+                    target.touch()          # not again at every login
+            if wanted():
+                break
+            # Another wallpaper was chosen meanwhile: go on with that one.
+            if configured_file(config) != path:
+                target.unlink(missing_ok=True)
         if not target.stat().st_size:
             return
         # The change is not seen: while the player is paused, or when the clip starts again.
@@ -410,6 +436,9 @@ def prune_cache(current, path=None):
     for copy in cache_directory().glob("fit-*.mp4"):
         if FITTED_NAME.fullmatch(copy.name) and (keep is None or not copy.name.startswith(keep)):
             copy.unlink()
+    for part in cache_directory().glob(".encoding-*.mp4"):      # left behind, or given up in a moment
+        if keep is None or not part.name.startswith(".encoding-" + keep):
+            part.unlink(missing_ok=True)
 
 
 # The first picture of the wallpaper, ready for the X server: at login it is on the screen
@@ -589,6 +618,14 @@ def desktop_picture(path, panscan, size):
     return desktop
 
 
+def open_picture(source):
+    """Image.open without its limit of 179 megapixels: these are the user's own files, and some phones
+    take pictures of 200."""
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = None
+    return Image.open(source)
+
+
 def as_rgb(image):
     """Turned the way the camera noted, and on black where it is transparent."""
     from PIL import Image, ImageOps
@@ -605,7 +642,7 @@ def all_frames(path):
     nothing for a still picture."""
     from PIL import Image, ImageSequence
     try:
-        image = Image.open(path)
+        image = open_picture(path)
     except OSError:
         image = None            # a video, or a format Pillow cannot read
     if image is not None:
@@ -715,9 +752,8 @@ def render_frames(path, look, screen):
 
 def first_frame(path):
     """The picture, or one frame of an animation or video, as RGB."""
-    from PIL import Image
     try:
-        with Image.open(path) as image:
+        with open_picture(path) as image:
             return as_rgb(image)
     except (OSError, ValueError):
         pass
@@ -733,7 +769,7 @@ def first_frame(path):
         except subprocess.TimeoutExpired:
             continue
         if result.returncode == 0 and result.stdout:
-            return Image.open(io.BytesIO(result.stdout)).convert("RGB")
+            return open_picture(io.BytesIO(result.stdout)).convert("RGB")
     raise RuntimeError(f"Cannot read a frame from {path}")
 
 
@@ -797,8 +833,7 @@ def save_background(rendered, target):
 def background_text(target):
     """The text fields of a background: {} when unreadable, None when missing."""
     try:
-        from PIL import Image
-        with Image.open(target) as image:
+        with open_picture(target) as image:
             # image.text would decode the whole picture first, 60 ms for each
             return {key: str(value) for key, value in image.info.items() if isinstance(value, str)}
     except FileNotFoundError:
@@ -1071,9 +1106,8 @@ def is_still(path):
     """A picture without animation: it needs no player."""
     if path.suffix.lower() not in STILL_SUFFIXES:
         return False
-    from PIL import Image
     try:
-        with Image.open(path) as image:
+        with open_picture(path) as image:
             return not getattr(image, "is_animated", False)
     except (OSError, ValueError):
         return True         # a format Pillow cannot read; first_frame uses ffmpeg
